@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..tokens import fit_lines
@@ -27,19 +30,44 @@ _FILLER = set(
 )
 
 
+@dataclass
+class _Selection:
+    target: str = ""
+
+
+# A tool can run in a worker with a copy of the request's context. The shared
+# selection lets the MCP recorder see the chosen target after the tool returns.
+_selection: ContextVar[_Selection | None] = ContextVar("codegraph_selection", default=None)
+
+
+@contextmanager
+def capture_context_target():
+    selection = _Selection()
+    token = _selection.set(selection)
+    try:
+        yield selection
+    finally:
+        _selection.reset(token)
+
+
 def task_context(tools: GraphTools, task: str, max_tokens: int) -> str:
     if max_tokens <= 0:
         raise ValueError("max_tokens must be positive")
     task = task.strip()
     if not task:
         raise ValueError("task must contain a symbol, route, path or search terms")
-    return fit_lines(_evidence(tools, task), max_tokens)
+    target, evidence = _evidence(tools, task)
+    selection = _selection.get()
+    if selection is not None:
+        selection.target = target
+    return fit_lines(evidence, max_tokens)
 
 
-def _evidence(tools: GraphTools, task: str) -> str:
+def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
     verb_route = _HTTP.search(task)
     if verb_route:
-        return tools.trace_endpoint(f"{verb_route[1].upper()} {verb_route[2].rstrip('.,;')}")
+        route = f"{verb_route[1].upper()} {verb_route[2].rstrip('.,;')}"
+        return route, tools.trace_endpoint(route)
 
     quoted = re.findall(r"`([^`]+)`", task)
     words = [s.strip(".:") for s in _ANCHOR.findall(task)]
@@ -51,9 +79,9 @@ def _evidence(tools: GraphTools, task: str) -> str:
         if "/" in anchor or "\\" in anchor:
             path = anchor.replace("\\", "/").removeprefix("./")
             if tools._query("SELECT 1 FROM files WHERE path = ?", (path,)):
-                return tools.get_file_outline(path)
+                return path, tools.get_file_outline(path)
             if path.startswith("/") and " " not in path:
-                return tools.trace_endpoint(path)
+                return path, tools.trace_endpoint(path)
 
         matches = tools._nodes_named(anchor)
         if not matches and "-" in anchor and " " not in anchor:
@@ -64,29 +92,29 @@ def _evidence(tools: GraphTools, task: str) -> str:
                 ("/" + anchor, "/" + anchor, tools.limit),
             )
             if endpoints:
-                return "\n".join(tools.trace_endpoint(r[0]) for r in endpoints)
+                return anchor, "\n".join(tools.trace_endpoint(r[0]) for r in endpoints)
         if len(matches) > 1:
-            return tools._disambiguate(anchor, matches)
+            return anchor, tools._disambiguate(anchor, matches)
         if not matches:
             continue
         node = matches[0]
         if node.type == "module":
             if anchor in quoted or anchor == task:
-                return tools.get_file_outline(node.path)
+                return node.path, tools.get_file_outline(node.path)
             continue
         _, warning = tools._checked_source(node.path, node.content_hash)
         if warning:
-            return warning
+            return anchor, warning
         if node.type == "hook":
-            return tools.get_neighbors(node.qualified_name)
+            return anchor, tools.get_neighbors(node.qualified_name)
         if node.type == "endpoint":
-            return tools.trace_endpoint(node.qualified_name)
+            return anchor, tools.trace_endpoint(node.qualified_name)
         label = node.qualified_name.partition("::")[2] or node.name
         header = f"{node.type} {label}  {node.path}:{node.line_start}"
         if node.type in ("class", "interface", "type_alias") and node.signature:
             header += "\n" + node.signature
         if _CALLEES.search(task):
-            return header + "\n" + tools.get_callees(node.qualified_name)
+            return anchor, header + "\n" + tools.get_callees(node.qualified_name)
         if _IMPACT.search(task) or _RELATION.search(task):
             callers = tools.get_callers(node.qualified_name).splitlines()
             confirmed = [s for s in callers if "[heuristic]" not in s]
@@ -94,7 +122,7 @@ def _evidence(tools: GraphTools, task: str) -> str:
             lines = [header, *confirmed]
             if possible:
                 lines.extend(["Possible callers", *possible])
-            return "\n".join(lines)
+            return anchor, "\n".join(lines)
         routes = tools._query(
             "SELECT DISTINCT ep.qualified_name FROM edges e JOIN nodes ep ON "
             "(e.type='handles' AND ep.id=e.src_id AND e.dst_id=?) OR "
@@ -103,7 +131,7 @@ def _evidence(tools: GraphTools, task: str) -> str:
             (node.id, node.id, tools.limit),
         )
         if routes:
-            return "\n".join(tools.trace_endpoint(r[0]) for r in routes)
-        return header
+            return anchor, "\n".join(tools.trace_endpoint(r[0]) for r in routes)
+        return anchor, header
 
-    return tools.search_symbol(" ".join(words) or task, match_any=True)
+    return "", tools.search_symbol(" ".join(words) or task, match_any=True)

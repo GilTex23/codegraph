@@ -41,11 +41,14 @@ def build_server(config: Config):
     """Create the MCP server bound to a project's graph."""
     from mcp.server import MCPServer
 
+    from ..usage import UsageRecorder, usage_path
+
     tools = GraphTools(config)
     server = MCPServer(
         name="codegraph",
         version="0.1.0",
         instructions=INSTRUCTIONS,
+        middleware=[UsageRecorder(usage_path(config))] if config.server.record_usage else [],
     )
 
     @server.tool()

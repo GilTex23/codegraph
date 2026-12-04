@@ -256,6 +256,7 @@ max_file_size_kb = 512
 [server]
 max_results = 50
 snippet_max_lines = 40
+record_usage = true
 
 # Reconstructs the links the language cannot express -- HTTP routes for
 # fastapi, hooks and template parts for wordpress.

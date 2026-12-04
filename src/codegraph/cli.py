@@ -8,6 +8,7 @@ mismatch) exits with a one-line message rather than a traceback.
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -55,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     stats = subparsers.add_parser("stats", help="what is in the graph")
     stats.add_argument("--config", type=Path, help="path to .codegraph.toml")
 
+    usage = subparsers.add_parser("usage", help="show how agents used this project's MCP tools")
+    usage.add_argument("--config", type=Path, help="path to .codegraph.toml")
+    usage.add_argument("--days", type=int, help="show calls from the last N days (default: all)")
+    usage.add_argument("--limit", type=int, default=10, help="number of targets and recent calls")
+    usage.add_argument("--json", action="store_true", help="print the report as JSON")
+
     guidance = subparsers.add_parser(
         "instructions", help="the block telling an agent this repo has a graph"
     )
@@ -100,6 +107,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_serve(config)
         if args.command == "stats":
             return _cmd_stats(config)
+        if args.command == "usage":
+            return _cmd_usage(config, args)
         if args.command == "instructions":
             return _cmd_instructions(config, args.write)
         if args.command == "query":
@@ -218,6 +227,28 @@ def _cmd_serve(config: Config) -> int:
         )
         return 2
     serve(config)
+    return 0
+
+
+def _cmd_usage(config: Config, args: argparse.Namespace) -> int:
+    from .usage import render_usage, usage_path, usage_report
+
+    if (args.days is not None and args.days < 1) or args.limit < 1:
+        print("error: --days and --limit must be positive", file=sys.stderr)
+        return 2
+    path = usage_path(config)
+    try:
+        report = usage_report(path, args.days, min(args.limit, sys.maxsize))
+    except (OSError, sqlite3.Error) as error:
+        print(f"error: cannot read {path}: {error}", file=sys.stderr)
+        return 2
+    report["recording_enabled"] = config.server.record_usage
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if not config.server.record_usage:
+            print("Recording disabled in [server] record_usage.")
+        print(render_usage(report))
     return 0
 
 

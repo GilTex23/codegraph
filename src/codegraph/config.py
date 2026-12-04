@@ -57,6 +57,7 @@ class IndexConfig:
 class ServerConfig:
     max_results: int = 50
     snippet_max_lines: int = 40
+    record_usage: bool = True
 
 
 @dataclass(slots=True)
@@ -165,7 +166,9 @@ def _build(raw: dict, path: Path) -> Config:
         raise ConfigError(f"{where}: [index] max_file_size_kb must be positive, got {max_kb}")
 
     server_raw = _section(raw, "server", where)
-    _reject_unknown(server_raw, {"max_results", "snippet_max_lines"}, where, "[server]")
+    _reject_unknown(
+        server_raw, {"max_results", "snippet_max_lines", "record_usage"}, where, "[server]"
+    )
     max_results = _int(server_raw, "max_results", 50, where, "[server]")
     snippet_max_lines = _int(server_raw, "snippet_max_lines", 40, where, "[server]")
     if max_results <= 0:
@@ -202,7 +205,11 @@ def _build(raw: dict, path: Path) -> Config:
             max_file_size_kb=max_kb,
             python_semantics=_bool(index_raw, "python_semantics", False, where, "[index]"),
         ),
-        server=ServerConfig(max_results=max_results, snippet_max_lines=snippet_max_lines),
+        server=ServerConfig(
+            max_results=max_results,
+            snippet_max_lines=snippet_max_lines,
+            record_usage=_bool(server_raw, "record_usage", True, where, "[server]"),
+        ),
         bridge=BridgeConfig(
             enabled=enabled,
             backend_framework=framework,

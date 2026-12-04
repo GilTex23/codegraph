@@ -63,11 +63,37 @@ files are skipped by content hash. Use `--full` to rebuild from scratch.
 ```bash
 codegraph init           # detect the layout and write the config
 codegraph stats          # what ended up in the graph
+codegraph usage          # how agents used this project's MCP tools
 codegraph query Task     # search without an agent, for debugging
 codegraph context "Who calls TaskService.list_tasks?" --max-tokens 300
 codegraph instructions   # the block telling an agent this repo has a graph
 codegraph serve          # MCP server on stdio
 ```
+
+## Agent usage
+
+`codegraph usage` shows call counts by MCP client and by tool, the most
+requested targets in the project, and the
+latest calls with UTC timestamps. Use `codegraph usage --days 7 --limit 20` to
+inspect the last week or add `--json` for a machine-readable report. One
+session is one stdio server process with a recorded call. The client name
+comes from MCP. An error counts a failed MCP request. An empty search result
+is a successful call.
+
+Counts are recorded locally from the first call to the updated server. Already
+running clients need to reconnect. The history lives beside the graph in
+`graph.db.usage.sqlite3` by default and survives full builds. Set
+`record_usage = false` under `[server]` to stop collection on the next
+connection. Reports remain available. Recorded targets include requested
+paths, symbol names, search terms, domains, routes and Git refs. For
+`context`, the recorder keeps the symbol, path or route selected by the
+search. A free-text fallback or an invalid task has an empty target. The
+question and response bodies are omitted from the history.
+
+Response tokens count the returned text blocks with `o200k_base`. Elapsed
+time measures tool handling before the statistics write. Shell commands,
+direct file reads and the model's total token consumption are outside the
+MCP server's view.
 
 ## Configuration
 
@@ -94,6 +120,7 @@ max_file_size_kb = 512
 [server]
 max_results = 50
 snippet_max_lines = 40
+record_usage = true
 
 # Optional: link frontend API calls to backend route handlers.
 [bridge]
