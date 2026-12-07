@@ -134,6 +134,8 @@ def test_existing_v1_index_upgrades_with_an_incremental_build(config, summary):
     with Database.open(config.db_path) as old, old.transaction():
         old.conn.execute("ALTER TABLE edges DROP COLUMN receiver_type")
         old.conn.execute("ALTER TABLE edges DROP COLUMN binding_target")
+        for column in ("evidence_file_id", "evidence", "condition"):
+            old.conn.execute(f"ALTER TABLE edges DROP COLUMN {column}")
         old.conn.execute("PRAGMA user_version = 1")
     assert build(config).forced_full
     with Database.open_readonly(config.db_path) as graph:

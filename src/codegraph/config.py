@@ -62,6 +62,18 @@ class ServerConfig:
 
 
 @dataclass(slots=True)
+class AsyncOperationsConfig:
+    submitter: str
+    worker: str
+    executor: str
+    enqueue: str
+    claim: str
+    finish: str
+    receipt: str
+    poll_operation: str
+
+
+@dataclass(slots=True)
 class UnixRPCConfig:
     socket_path: str
     client: str
@@ -69,6 +81,7 @@ class UnixRPCConfig:
     dispatcher: str
     operation_parameter: str = "method"
     skip_when_true: str = ""
+    async_operations: AsyncOperationsConfig | None = None
 
 
 @dataclass(slots=True)
@@ -238,6 +251,7 @@ def _build(raw: dict, path: Path) -> Config:
                 "dispatcher",
                 "operation_parameter",
                 "skip_when_true",
+                "async_operations",
             },
             where,
             rpc_section,
@@ -249,6 +263,7 @@ def _build(raw: dict, path: Path) -> Config:
             dispatcher=_str(rpc_raw, "dispatcher", "", where, rpc_section),
             operation_parameter=_str(rpc_raw, "operation_parameter", "method", where, rpc_section),
             skip_when_true=_str(rpc_raw, "skip_when_true", "", where, rpc_section),
+            async_operations=_async_operations(rpc_raw, where),
         )
         if not rpc.socket_path.startswith("/") or not all(
             "::" in name for name in (rpc.client, rpc.handler_factory, rpc.dispatcher)
@@ -282,6 +297,20 @@ def _build(raw: dict, path: Path) -> Config:
         ),
         source=path,
     )
+
+
+def _async_operations(rpc: dict, where: str) -> AsyncOperationsConfig | None:
+    if "async_operations" not in rpc:
+        return None
+    section = "[bridge.unix_rpc.async_operations]"
+    raw = _section(rpc, "async_operations", where)
+    symbols = ("submitter", "worker", "executor", "enqueue", "claim", "finish", "receipt")
+    _reject_unknown(raw, {*symbols, "poll_operation"}, where, section)
+    names = {name: _str(raw, name, "", where, section) for name in symbols}
+    poll = _str(raw, "poll_operation", "", where, section)
+    if not poll or any("::" not in symbol for symbol in names.values()):
+        raise ConfigError(f"{where}: {section} needs qualified function names and poll_operation")
+    return AsyncOperationsConfig(**names, poll_operation=poll)
 
 
 def _section(raw: dict, name: str, where: str) -> dict:

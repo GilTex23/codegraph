@@ -21,6 +21,7 @@ from ..db import Database
 from ..models import ParseResult
 from .bridge import BridgeStats, run_bridge
 from .deployment import parse_deployment, resolve_deployment
+from .enrichment import enrich
 from .php_parser import parse_php
 from .python_parser import parse_python
 from .python_semantics import PythonSemantics
@@ -194,6 +195,7 @@ def build(
         summary.heuristic_edges += resolve_deployment(db)
 
         summary.bridge = run_bridge(db, config)
+        enrich(db, config)
 
         db.set_meta("codegraph_version", __version__)
         db.set_meta("codegraph_build", source_fingerprint())

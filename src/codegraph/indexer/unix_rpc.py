@@ -8,15 +8,17 @@ from dataclasses import dataclass
 
 from ..config import Config
 from ..db import Database
+from .evidence import Evidence
 from .walker import read_source
 
 
 @dataclass(slots=True)
 class RPCGraph:
     factory_file: str
+    factory_file_id: int
     factory_line: int
     client: int
-    operations: dict[str, int]
+    operations: dict[str, tuple[int, Evidence]]
     skip_when_true: str
 
     @classmethod
@@ -37,17 +39,20 @@ class RPCGraph:
         ).fetchall()
         socket_id = sockets[0]["parent_id"] if len(sockets) == 1 else None
         db.conn.execute(
-            "INSERT INTO edges(src_id, dst_id, dst_name, type, line, resolved, confidence) "
-            "VALUES (?, ?, ?, 'rpc_socket', ?, ?, 'heuristic')",
+            "INSERT INTO edges(src_id, dst_id, dst_name, type, line, evidence_file_id, "
+            "evidence, resolved, confidence) "
+            "VALUES (?, ?, ?, 'rpc_socket', ?, ?, ?, ?, 'heuristic')",
             (
                 client["id"],
                 socket_id,
                 rpc.socket_path,
                 client["line_start"],
+                client["file_id"],
+                "Client and Unix socket declared in the RPC configuration",
                 int(socket_id is not None),
             ),
         )
-        operations: dict[str, int] = {}
+        operations: dict[str, tuple[int, Evidence]] = {}
         if dispatcher["parent_id"] is not None:
             names = _dispatch_names(
                 config, dispatcher["path"], dispatcher["line_start"], rpc.operation_parameter
@@ -60,10 +65,19 @@ class RPCGraph:
                 )
             }
             operations = {
-                operation: members[name] for operation, name in names.items() if name in members
+                operation: (
+                    members[name],
+                    Evidence(
+                        dispatcher["file_id"], line, "Literal RPC dispatch branch", condition,
+                        "heuristic",
+                    ),
+                )
+                for operation, (name, line, condition) in names.items()
+                if name in members
             }
         return cls(
             factory["path"],
+            factory["file_id"],
             factory["line_start"],
             client["id"],
             operations,
@@ -73,19 +87,18 @@ class RPCGraph:
     def connect(self, db: Database, endpoint: int, operation: str, line: int) -> None:
         # The transport was declared in project settings and can be overridden
         # in application code. The receiver is inferred from a dispatch branch.
-        edges = [("rpc_client", self.client)]
+        Evidence(
+            self.factory_file_id, line, "HTTP registration names this RPC operation",
+            confidence="heuristic",
+        ).edge(db, endpoint, self.client, "rpc_client", operation)
         if operation in self.operations:
-            edges.append(("rpc_handler", self.operations[operation]))
-        db.conn.executemany(
-            "INSERT INTO edges(src_id, dst_id, dst_name, type, line, resolved, confidence) "
-            "VALUES (?, ?, ?, ?, ?, 1, 'heuristic')",
-            [(endpoint, target, operation, kind, line) for kind, target in edges],
-        )
+            target, evidence = self.operations[operation]
+            evidence.edge(db, endpoint, target, "rpc_handler", operation)
 
 
 def _function(db: Database, qualified_name: str):
     rows = db.conn.execute(
-        "SELECT n.id, n.parent_id, n.line_start, f.path FROM nodes n "
+        "SELECT n.id, n.parent_id, n.line_start, n.file_id, f.path FROM nodes n "
         "JOIN files f ON f.id=n.file_id WHERE n.qualified_name = ? "
         "AND n.type IN ('function','method')",
         (qualified_name,),
@@ -93,12 +106,14 @@ def _function(db: Database, qualified_name: str):
     return rows[0] if len(rows) == 1 else None
 
 
-def _dispatch_names(config: Config, path: str, line: int, parameter: str) -> dict[str, str]:
+def _dispatch_names(
+    config: Config, path: str, line: int, parameter: str
+) -> dict[str, tuple[str, int, str]]:
     try:
         tree = ast.parse(read_source(config.root / path), filename=path)
     except (OSError, SyntaxError, ValueError):
         return {}
-    candidates: dict[str, set[str]] = defaultdict(set)
+    candidates: dict[str, set[tuple[str, int, str]]] = defaultdict(set)
     for fn in ast.walk(tree):
         if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
             continue
@@ -127,7 +142,9 @@ def _dispatch_names(config: Config, path: str, line: int, parameter: str) -> dic
                         and isinstance(target.value, ast.Name)
                         and target.value.id == "self"
                     ):
-                        candidates[operation].add(target.attr)
+                        candidates[operation].add(
+                            (target.attr, statement.lineno, ast.unparse(test))
+                        )
     return {
         operation: next(iter(names)) for operation, names in candidates.items() if len(names) == 1
     }

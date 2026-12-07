@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .models import ParseResult
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS files (
@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS edges (
     binding_target TEXT,
     type TEXT NOT NULL,
     line INTEGER,
+    evidence_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    evidence TEXT,
+    condition TEXT,
     resolved INTEGER NOT NULL DEFAULT 0,
     confidence TEXT NOT NULL DEFAULT 'exact'
 );
@@ -241,7 +244,7 @@ class Database:
         has_tables = self.conn.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='nodes'"
         ).fetchone()[0]
-        if has_tables and version in (1, 2):
+        if has_tables and version in (1, 2, 3):
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
                 version = self.conn.execute("PRAGMA user_version").fetchone()[0]
@@ -249,6 +252,13 @@ class Database:
                     self.conn.execute("ALTER TABLE edges ADD COLUMN receiver_type TEXT")
                 if version in (1, 2):
                     self.conn.execute("ALTER TABLE edges ADD COLUMN binding_target TEXT")
+                if version in (1, 2, 3):
+                    self.conn.execute(
+                        "ALTER TABLE edges ADD COLUMN evidence_file_id INTEGER "
+                        "REFERENCES files(id) ON DELETE SET NULL"
+                    )
+                    self.conn.execute("ALTER TABLE edges ADD COLUMN evidence TEXT")
+                    self.conn.execute("ALTER TABLE edges ADD COLUMN condition TEXT")
                     self.conn.execute("DELETE FROM meta WHERE key = 'codegraph_build'")
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]

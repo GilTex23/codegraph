@@ -28,6 +28,7 @@ For a known literal or a single declaration, a targeted text search also works.
   get_file_outline         -> instead of reading a whole file
   get_change_impact        -> what am I editing, and what does it break
   trace_endpoint           -> follow one HTTP route end to end
+  trace_operation          -> follow one queued RPC operation and its receipt
 
 A result tagged `[heuristic]` is a candidate inferred from names, types or
 route patterns. Check the call site to confirm it. `third-party` identifies a
@@ -180,6 +181,11 @@ def build_server(config: Config):
         returned, marked as such.
         """
         return tools.trace_endpoint(path_or_name)
+
+    @server.tool()
+    def trace_operation(name: str) -> str:
+        """Trace a named queued RPC operation from admission through execution and polling."""
+        return tools.trace_operation(name)
 
     return server
 

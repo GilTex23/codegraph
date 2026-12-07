@@ -9,6 +9,7 @@ bodies unless a tool explicitly promises them.
 
 from __future__ import annotations
 
+import ast
 import re
 import sqlite3
 import subprocess
@@ -22,6 +23,25 @@ from ..indexer.walker import hash_text, read_source
 
 MAX_DEPTH = 2
 NEIGHBOR_HARD_LIMIT = 60
+OPERATION_LABELS = {
+    "queues_operation": "HTTP route",
+    "calls_api": "Initiating UI",
+    "rpc_client": "RPC client",
+    "rpc_socket": "Unix socket",
+    "operation_submit": "Admission",
+    "operation_enqueue": "Enqueue",
+    "operation_worker": "Worker",
+    "operation_claim": "Claim",
+    "operation_execute": "Execute",
+    "operation_handler": "Handler",
+    "operation_finish": "Persist result",
+    "operation_receipt": "Read receipt",
+    "operation_poll": "Poll route",
+    "operation_ui": "Polling UI",
+    "reads": "Reads",
+    "writes": "Writes",
+    "tests": "Test reference",
+}
 
 _LAYER_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("model", ("models", "model", "entities", "domain")),
@@ -494,12 +514,16 @@ class GraphTools:
             placeholders = ",".join("?" * len(frontier))
             rows = self._query(
                 "SELECT e.type, e.confidence, 'out' AS direction, t.id, t.name, t.type AS ntype, "
-                "tf.path, t.line_start FROM edges e JOIN nodes t ON t.id = e.dst_id "
-                f"JOIN files tf ON tf.id = t.file_id WHERE e.src_id IN ({placeholders}) "
+                "tf.path, t.line_start, e.line AS evidence_line, ef.path AS evidence_path, "
+                "e.evidence, e.condition FROM edges e JOIN nodes t ON t.id = e.dst_id "
+                "JOIN files tf ON tf.id = t.file_id LEFT JOIN files ef ON ef.id=e.evidence_file_id "
+                f"WHERE e.src_id IN ({placeholders}) "
                 "UNION ALL "
                 "SELECT e.type, e.confidence, 'in' AS direction, s.id, s.name, s.type AS ntype, "
-                "sf.path, s.line_start FROM edges e JOIN nodes s ON s.id = e.src_id "
-                f"JOIN files sf ON sf.id = s.file_id WHERE e.dst_id IN ({placeholders}) "
+                "sf.path, s.line_start, e.line, ef.path, e.evidence, e.condition "
+                "FROM edges e JOIN nodes s ON s.id = e.src_id "
+                "JOIN files sf ON sf.id = s.file_id LEFT JOIN files ef ON ef.id=e.evidence_file_id "
+                f"WHERE e.dst_id IN ({placeholders}) "
                 "LIMIT ?",
                 (*frontier, *frontier, NEIGHBOR_HARD_LIMIT),
             )
@@ -515,6 +539,12 @@ class GraphTools:
                     f"{'  ' * (level + 1)}{arrow} {row['type']} {row['name']}  {row['ntype']}  "
                     f"{row['path']}:{row['line_start']}{mark}"
                 )
+                if row["evidence_path"]:
+                    lines.append(
+                        f"{'  ' * (level + 2)}{row['evidence_path']}:{row['evidence_line']} "
+                        f"{row['evidence']}"
+                        + (f"  if {row['condition']}" if row["condition"] else "")
+                    )
         if len(lines) > NEIGHBOR_HARD_LIMIT:
             lines = lines[:NEIGHBOR_HARD_LIMIT]
             lines.append("... truncated")
@@ -670,7 +700,75 @@ class GraphTools:
                 mark = " [heuristic]" if row["confidence"] == "heuristic" else ""
                 out.append(f"  <- frontend {row['name']}  {row['path']}:{row['line']}{mark}")
             self._trace_rpc(endpoint["id"], out)
+            for operation in self._query(
+                "SELECT n.name FROM edges e JOIN nodes n ON n.id=e.dst_id "
+                "WHERE e.src_id=? AND e.type='queues_operation' LIMIT ?",
+                (endpoint["id"], self.limit),
+            ):
+                out.append(self.trace_operation(operation["name"]))
         return "\n".join(out)
+
+    def operation_steps(self, name: str) -> list[dict]:
+        """Return the ordered stage targets and their source evidence."""
+        rows = self._query(
+            "WITH op AS (SELECT id FROM nodes WHERE type='operation' "
+            "AND (name=? OR qualified_name=?)), "
+            "routes AS (SELECT src_id FROM edges WHERE type='queues_operation' "
+            "AND dst_id IN (SELECT id FROM op)), "
+            "steps AS ("
+            "SELECT e.*, e.dst_id AS target FROM edges e WHERE e.src_id IN (SELECT id FROM op) "
+            "AND e.type LIKE 'operation_%' "
+            "UNION ALL SELECT e.*, e.src_id FROM edges e "
+            "WHERE (e.type IN ('queues_operation','tests') AND e.dst_id IN (SELECT id FROM op)) "
+            "OR (e.type='calls_api' AND e.dst_id IN (SELECT src_id FROM routes)) "
+            "UNION ALL SELECT e.*, e.dst_id FROM edges e WHERE e.type='rpc_client' "
+            "AND e.src_id IN (SELECT src_id FROM routes) "
+            "UNION ALL SELECT e.*, e.dst_id FROM edges e WHERE e.type='rpc_socket' "
+            "AND e.src_id IN (SELECT dst_id FROM edges WHERE type='rpc_client' "
+            "AND src_id IN (SELECT src_id FROM routes)) "
+            "UNION ALL SELECT e.*, e.dst_id FROM edges e WHERE e.type IN ('reads','writes') "
+            "AND e.src_id IN (SELECT dst_id FROM edges WHERE src_id IN (SELECT id FROM op) "
+            "AND type IN ('operation_enqueue','operation_claim','operation_handler',"
+            "'operation_finish','operation_receipt'))"
+            ") SELECT s.type,s.line,s.evidence,s.condition,s.confidence,s.dst_name,"
+            "n.name,n.qualified_name,n.line_start,f.path,COALESCE(ef.path,source_file.path) "
+            "AS evidence_path FROM steps s "
+            "JOIN nodes n ON n.id=s.target JOIN files f ON f.id=n.file_id "
+            "JOIN nodes source ON source.id=s.src_id "
+            "JOIN files source_file ON source_file.id=source.file_id "
+            "LEFT JOIN files ef ON ef.id=s.evidence_file_id ORDER BY s.id",
+            (name, name),
+        )
+        order = ["calls_api", *(kind for kind in OPERATION_LABELS if kind != "calls_api")]
+        rpc = self.config.bridge.unix_rpc
+        parameter = rpc.operation_parameter if rpc else "method"
+        operation = name.removeprefix("rpc::")
+        return [
+            {**dict(row), "label": OPERATION_LABELS[row["type"]]}
+            for row in sorted(rows, key=lambda row: order.index(row["type"]))
+            if row["type"] not in ("reads", "writes", "operation_finish")
+            or _accepts_operation(row["condition"], parameter, operation)
+        ]
+
+    def trace_operation(self, name: str) -> str:
+        steps = self.operation_steps(name)
+        if not steps:
+            return f"no indexed async operation matches {name!r}"
+        lines = [f"Operation {name}"]
+        for step in steps[: self.limit]:
+            mark = " [heuristic]" if step["confidence"] == "heuristic" else ""
+            target = (
+                step["dst_name"]
+                if step["type"] == "rpc_socket"
+                else step["qualified_name"].rsplit("::", 1)[-1]
+            )
+            where = f"{step['path']}:{step['line_start']}"
+            lines.append(f"  {step['label']}: {target}  {where}{mark}")
+            if step["line"]:
+                guard = f"  ({step['condition']})" if step["condition"] else ""
+                reason = f"  {step['evidence']}" if step["evidence"] else ""
+                lines.append(f"    {step['evidence_path']}:{step['line']}{reason}{guard}")
+        return _with_truncation_note(lines, len(steps), self.limit)
 
     def _trace_rpc(self, endpoint: int, out: list[str]) -> None:
         for row in self._query(
@@ -712,6 +810,44 @@ class GraphTools:
 
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _accepts_operation(condition: str | None, parameter: str, operation: str) -> bool:
+    if not condition:
+        return True
+    try:
+        test = ast.parse(condition, mode="eval").body
+    except (SyntaxError, ValueError):
+        return True
+
+    def evaluate(node: ast.expr) -> bool | None:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            value = evaluate(node.operand)
+            return None if value is None else not value
+        if isinstance(node, ast.BoolOp):
+            values = [evaluate(value) for value in node.values]
+            decisive = isinstance(node.op, ast.Or)
+            return decisive if decisive in values else None if None in values else not decisive
+        if (
+            not isinstance(node, ast.Compare)
+            or len(node.ops) != 1
+            or not isinstance(node.left, ast.Name)
+            or node.left.id != parameter
+        ):
+            return None
+        comparator = node.comparators[0]
+        op = node.ops[0]
+        if isinstance(op, ast.Eq | ast.NotEq) and isinstance(comparator, ast.Constant):
+            return (operation == comparator.value) == isinstance(op, ast.Eq)
+        if (
+            isinstance(op, ast.In | ast.NotIn)
+            and isinstance(comparator, ast.List | ast.Tuple | ast.Set)
+            and all(isinstance(item, ast.Constant) for item in comparator.elts)
+        ):
+            return (operation in [item.value for item in comparator.elts]) == isinstance(op, ast.In)
+        return None
+
+    return evaluate(test) is not False
 
 
 def _git(root: Path, *args: str) -> str | None:

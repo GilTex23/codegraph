@@ -84,6 +84,18 @@ def build_parser() -> argparse.ArgumentParser:
     context.add_argument("--max-tokens", type=int, default=1200)
     context.add_argument("--config", type=Path, help="path to .codegraph.toml")
 
+    operation = subparsers.add_parser("trace-operation", help="trace a queued RPC operation")
+    operation.add_argument("name")
+    operation.add_argument("--config", type=Path, help="path to .codegraph.toml")
+
+    view = subparsers.add_parser("view", help="open an interactive HTML snapshot of the graph")
+    view.add_argument("focus", nargs="?", default="", help="initial symbol, route or operation")
+    view.add_argument("--config", type=Path, help="path to .codegraph.toml")
+    view.add_argument(
+        "--output", type=Path, help="HTML path (default: graph.html beside the index)"
+    )
+    view.add_argument("--no-open", action="store_true", help="export the HTML without opening it")
+
     return parser
 
 
@@ -113,12 +125,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_instructions(config, args.write)
         if args.command == "query":
             return _cmd_query(config, args.symbol, definition=args.definition)
-        if args.command == "context":
+        if args.command == "view":
+            from .server.graph_view import export_graph
+
+            try:
+                page = export_graph(
+                    config, args.output or config.db_path.with_name("graph.html"), args.focus
+                )
+            except ValueError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            print(page)
+            if not args.no_open:
+                import webbrowser
+
+                webbrowser.open(page.as_uri())
+        if args.command in {"context", "trace-operation"}:
             from .server.tools import GraphTools
 
             tools = GraphTools(config)
             try:
-                print(tools.context(args.task, args.max_tokens))
+                if args.command == "trace-operation":
+                    print(tools.trace_operation(args.name))
+                else:
+                    print(tools.context(args.task, args.max_tokens))
             except ValueError as error:
                 print(f"error: {error}", file=sys.stderr)
                 return 2

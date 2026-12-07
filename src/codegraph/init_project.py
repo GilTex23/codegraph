@@ -60,6 +60,7 @@ SERVER_TOOLS = (
     "get_project_overview",
     "get_domain_slice",
     "trace_endpoint",
+    "trace_operation",
 )
 
 

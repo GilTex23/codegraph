@@ -30,6 +30,11 @@ NODE_TYPES = (
     "service",
     "directive",
     "command",
+    "operation",
+    "sqlite_table",
+    "state_file",
+    "config_file",
+    "config_key",
 )
 
 # Edge types.  'handles' / 'calls_api' come from the HTTP bridge pass.

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeGraph Relationships</title>
+<style>/* GRAPH_STYLE */</style>
+</head>
+<body>
+<header>
+  <div class="brand"><strong>CodeGraph</strong><span id="project"></span></div>
+  <button type="button" id="project-view">Project overview</button>
+</header>
+<div id="shell">
+  <nav aria-label="Graph search">
+    <label for="search">Find a symbol or route</label>
+    <input id="search" type="search" placeholder="Search the project" autocomplete="off">
+    <p id="result-status" aria-live="polite"></p>
+    <div id="results"></div>
+  </nav>
+
+  <main>
+    <div class="scope">
+      <div>
+        <h1 id="scope-name">Project overview</h1>
+        <p id="scope-stats" class="muted" aria-live="polite"></p>
+      </div>
+      <div class="mode" role="group" aria-label="View mode">
+        <button type="button" id="graph-mode" aria-pressed="true">Graph</button>
+        <button type="button" id="list-mode" aria-pressed="false">Connections</button>
+      </div>
+    </div>
+
+    <div id="toolbar" aria-label="Graph filters" hidden>
+      <label id="direction-label">Direction
+        <select id="direction">
+          <option value="both">Both ways</option>
+          <option value="in">Incoming</option>
+          <option value="out">Outgoing</option>
+        </select>
+      </label>
+      <label id="depth-label">Depth
+        <select id="depth">
+          <option value="1">1 hop</option>
+          <option value="2">2 hops</option>
+          <option value="3">3 hops</option>
+        </select>
+      </label>
+      <label>Relationship
+        <select id="relation"></select>
+      </label>
+      <button type="button" id="show-more" hidden>Show more</button>
+    </div>
+
+    <section id="board" aria-label="Interactive relationship canvas">
+      <canvas id="canvas" tabindex="0" aria-label="Directed graph"
+        aria-describedby="canvas-help">Open Connections for the same graph as a list.</canvas>
+      <p id="empty" hidden>No indexed nodes in this view.</p>
+      <p id="hover" hidden aria-hidden="true"></p>
+      <div id="camera" role="group" aria-label="Zoom and position">
+        <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+        <output id="zoom-level" aria-label="Zoom level">100%</output>
+        <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+        <button type="button" id="fit">Fit</button>
+      </div>
+    </section>
+    <div id="connections" role="region" aria-label="Connections list" hidden></div>
+
+    <div id="key">
+      <ul id="legend" aria-label="Node colors"></ul>
+      <p id="canvas-help">Drag to pan, scroll or pinch to zoom. Select a node or arrow for details.</p>
+    </div>
+  </main>
+
+  <aside id="details" aria-label="Graph inspector">
+    <section id="inspector" aria-live="polite"></section>
+    <details id="operation" hidden>
+      <summary>Operation stages</summary>
+      <div id="stages"></div>
+    </details>
+  </aside>
+</div>
+
+<script id="snapshot" type="application/json"><!--GRAPH_DATA--></script>
+<script>/* GRAPH_TOPOLOGY */</script>
+<script>/* GRAPH_CANVAS */</script>
+<script>/* GRAPH_APP */</script>
+</body>
+</html>

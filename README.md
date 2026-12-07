@@ -182,6 +182,59 @@ dispatcher that return a single `self.method(…)` target. It can link to the
 declared socket unit when the socket path is indexed. The RPC edges describe
 the configured transport and inferred downstream code.
 
+For a queued Unix RPC implementation, identify the admission, worker and
+journal functions as well:
+
+```toml
+[bridge.unix_rpc.async_operations]
+submitter = "agent/management.py::Controller.submit"
+worker = "agent/socket.py::execute_jobs"
+executor = "agent/management.py::Controller.execute"
+enqueue = "agent/journal.py::Journal.admit"
+claim = "agent/journal.py::Journal.work"
+finish = "agent/journal.py::Journal.finish"
+receipt = "agent/journal.py::Journal.operation"
+poll_operation = "operations.get"
+```
+
+CodeGraph checks the indexed call sites between the configured functions
+and looks for a literal operation branch in the worker's executor.
+Use `trace_operation("dns.replace")` over MCP or
+`codegraph trace-operation dns.replace` on the command line.
+
+The index also records literal SQLite reads and writes, statically identifiable
+Python file accesses, and environment key names. It follows file path
+arguments through up to two layers of simple wrappers. Test edges record
+calls from indexed test code, literal HTTP requests, and identifiable job
+helpers. Each added edge carries the source location, the reason for the
+link, and an enclosing branch condition where available.
+
+## Viewing the graph
+
+`codegraph view` opens an interactive HTML snapshot of the existing index.
+The project overview aggregates resolved relationships by top-level
+directory. Open a directory or search for a symbol, route or operation to
+explore the underlying graph. Follow arrowheads for direction, use the
+distance and relationship filters to narrow the view, and select an arrow
+to see its evidence. Dashed arrows denote heuristic relationships.
+Repeated edges with the same endpoints, direction, type and confidence
+share one arrow. The inspector lists each source location separately.
+
+Drag the canvas to pan, scroll or pinch to zoom, and use **Fit** to recenter.
+On a desktop, drag a node to adjust its placement or double-click to focus
+its neighborhood. Use **Connections** for the same view as a keyboard-
+accessible list. The URL fragment keeps the view, focus and filters when
+you open the same snapshot again.
+
+```bash
+codegraph view
+codegraph view dns.replace
+codegraph view --output graph.html --no-open
+```
+
+The default HTML file is written beside the index database. It works offline
+in a browser. Re-run the command to refresh the snapshot after a build.
+
 ## Connecting an agent
 
 The server speaks MCP over stdio, so any MCP client can run it. Every path
@@ -471,7 +524,7 @@ Two deliberate departures from the obvious design, both load-bearing:
   the importing file is skipped.
 
 The schema version lives in `PRAGMA user_version`. A normal build upgrades
-versions 1 and 2 to version 3 and refreshes their parsed evidence.
+versions 1–3 to version 4 and refreshes their parsed evidence.
 
 ## Measuring agent tasks
 
