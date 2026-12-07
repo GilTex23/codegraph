@@ -20,12 +20,13 @@ from ..config import Config
 from ..db import Database
 from ..models import ParseResult
 from .bridge import BridgeStats, run_bridge
+from .deployment import parse_deployment, resolve_deployment
 from .php_parser import parse_php
 from .python_parser import parse_python
 from .python_semantics import PythonSemantics
 from .resolver import ResolveStats, resolve
 from .ts_parser import parse_typescript
-from .walker import walk
+from .walker import DEPLOYMENT_LANGUAGES, walk
 
 __all__ = ["BuildSummary", "build"]
 
@@ -127,6 +128,8 @@ def parse_source(rel_path: str, source: str, language: str) -> ParseResult:
         return parse_python(rel_path, source)
     if language == "php":
         return parse_php(rel_path, source)
+    if language in DEPLOYMENT_LANGUAGES:
+        return parse_deployment(rel_path, source, language)
     return parse_typescript(rel_path, source, language)
 
 
@@ -188,6 +191,7 @@ def build(
         summary.heuristic_edges = resolve_stats.heuristic
         summary.dropped_builtin_edges = resolve_stats.dropped_builtins
         summary.external_edges = resolve_stats.external
+        summary.heuristic_edges += resolve_deployment(db)
 
         summary.bridge = run_bridge(db, config)
 

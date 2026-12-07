@@ -114,6 +114,16 @@ def test_detection_finds_fastapi_and_the_frontend_api_directory(fresh: Path):
     assert detected.frontend_api_dir == "frontend/src/api/"
 
 
+def test_init_detects_a_single_file_http_client(tmp_path: Path):
+    (tmp_path / "app.py").write_text("from fastapi import FastAPI\n", encoding="utf-8")
+    assert detect(tmp_path).framework == "fastapi"  # backend-only also enables route indexing
+    (tmp_path / "api.ts").write_text("export const client = {}", encoding="utf-8")
+    init_project(tmp_path, clients=(), update_gitignore=False)
+    config = load_config(cwd=tmp_path)
+    assert config.bridge.enabled
+    assert config.bridge.frontend_api_dir == "api.ts"
+
+
 def test_bridge_stays_off_without_fastapi(tmp_path: Path):
     root = make_project(tmp_path / "plain", fastapi=False)
     result = init_project(root, clients=[])

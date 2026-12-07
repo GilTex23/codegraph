@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .models import ParseResult
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS files (
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS edges (
     dst_name TEXT,
     dst_full TEXT,
     receiver_type TEXT,
+    binding_target TEXT,
     type TEXT NOT NULL,
     line INTEGER,
     resolved INTEGER NOT NULL DEFAULT 0,
@@ -240,11 +241,14 @@ class Database:
         has_tables = self.conn.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='nodes'"
         ).fetchone()[0]
-        if has_tables and version == 1:
+        if has_tables and version in (1, 2):
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
-                if self.conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 1:
                     self.conn.execute("ALTER TABLE edges ADD COLUMN receiver_type TEXT")
+                if version in (1, 2):
+                    self.conn.execute("ALTER TABLE edges ADD COLUMN binding_target TEXT")
                     self.conn.execute("DELETE FROM meta WHERE key = 'codegraph_build'")
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
@@ -383,7 +387,8 @@ class Database:
 
         self.conn.executemany(
             "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, "
-            "receiver_type, resolved, confidence) VALUES (?, NULL, ?, ?, ?, ?, ?, 0, 'exact')",
+            "receiver_type, binding_target, resolved, confidence) "
+            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0, 'exact')",
             [
                 (
                     id_map[edge.src_local],
@@ -392,6 +397,7 @@ class Database:
                     edge.type,
                     edge.line,
                     edge.receiver_type,
+                    edge.binding_target,
                 )
                 for edge in result.edges
                 if edge.src_local in id_map

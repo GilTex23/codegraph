@@ -669,7 +669,26 @@ class GraphTools:
             ):
                 mark = " [heuristic]" if row["confidence"] == "heuristic" else ""
                 out.append(f"  <- frontend {row['name']}  {row['path']}:{row['line']}{mark}")
+            self._trace_rpc(endpoint["id"], out)
         return "\n".join(out)
+
+    def _trace_rpc(self, endpoint: int, out: list[str]) -> None:
+        for row in self._query(
+            "SELECT e.type, e.dst_name, n.name, n.line_start, f.path, "
+            "s.dst_name AS socket_path, sf.path AS socket_file, sn.line_start AS socket_line "
+            "FROM edges e JOIN nodes n ON n.id=e.dst_id JOIN files f ON f.id=n.file_id "
+            "LEFT JOIN edges s ON e.type='rpc_client' AND s.src_id=n.id AND s.type='rpc_socket' "
+            "LEFT JOIN nodes sn ON sn.id=s.dst_id LEFT JOIN files sf ON sf.id=sn.file_id "
+            "WHERE e.src_id = ? AND e.type IN ('rpc_client', 'rpc_handler') "
+            "ORDER BY e.id",
+            (endpoint,),
+        ):
+            where = f"{row['path']}:{row['line_start']}"
+            label = "RPC client" if row["type"] == "rpc_client" else "native handler"
+            out.append(f"  -> {label} {row['name']}  {where} [heuristic]")
+            if row["socket_path"]:
+                unit = f"  {row['socket_file']}:{row['socket_line']}" if row["socket_file"] else ""
+                out.append(f"  -> Unix RPC {row['dst_name']} via {row['socket_path']}{unit}")
 
     def _trace_without_bridge(self, path_or_name: str) -> str:
         has_endpoints = self._query("SELECT count(*) FROM nodes WHERE type = 'endpoint'")[0][0]

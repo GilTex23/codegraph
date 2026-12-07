@@ -158,7 +158,8 @@ class _Resolver:
             updates: list[tuple[int, str, int]] = []
             externals: list[tuple[int]] = []
             rows = conn.execute(
-                "SELECT e.id, e.src_id, e.dst_name, e.dst_full, e.receiver_type, e.type, "
+                "SELECT e.id, e.src_id, e.dst_name, e.dst_full, e.receiver_type, e.binding_target, "
+                "e.type, "
                 "e.line, n.file_id "
                 "FROM edges e JOIN nodes n ON n.id = e.src_id "
                 "WHERE e.type IN ('calls','inherits','decorates','implements',"
@@ -180,6 +181,9 @@ class _Resolver:
                         if target is None and not row["dst_name"].startswith(".")
                         else "exact"
                     )
+                elif row["binding_target"] is not None:
+                    target = self._resolve_callable_default(source_file, row["binding_target"])
+                    confidence = "heuristic" if target is not None else "exact"
                 else:
                     target, confidence = self._resolve_symbol_edge(
                         source_file,
@@ -238,7 +242,7 @@ class _Resolver:
         placeholders = ",".join("?" * len(drop))
         cursor = conn.execute(
             f"DELETE FROM edges WHERE type = 'calls' AND dst_name IN ({placeholders}) "
-            "AND (dst_full IS NULL OR dst_full = dst_name)",
+            "AND binding_target IS NULL AND (dst_full IS NULL OR dst_full = dst_name)",
             drop,
         )
         return cursor.rowcount or 0
@@ -340,6 +344,14 @@ class _Resolver:
         self.ts_aliases.sort(key=lambda item: len(item[0]), reverse=True)
 
     # -------------------------------------------------------- edge resolution
+
+    def _resolve_callable_default(self, source: _File, name: str) -> int | None:
+        if not name:
+            return None
+        local = self._in_file(source.id, name)
+        target = local.id if local else self._via_import(source, name, name)[0]
+        node = self.nodes.get(target) if target is not None else None
+        return target if node and node.type in ("function", "class") else None
 
     def _resolve_import_edge(self, source: _File, raw_module: str) -> int | None:
         target = self._resolve_module(source, raw_module)
@@ -646,9 +658,7 @@ def python_module_keys(path: str) -> list[str]:
 
 def _family(language: str) -> str:
     """Languages never resolve into one another; tsx counts as TypeScript."""
-    if language in ("python", "php"):
-        return language
-    return "typescript"
+    return "typescript" if language == "tsx" else language
 
 
 def _raw_module(imp: _Import) -> str:

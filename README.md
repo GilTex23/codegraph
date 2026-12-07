@@ -129,6 +129,59 @@ backend_framework = "fastapi"
 frontend_api_dir = "frontend/src/api/"
 ```
 
+In a Git working tree, both `init` and `build` inspect tracked files and
+untracked files Git does not ignore. The `include`, `languages`, and `exclude`
+filters still apply. Without Git, those filters apply to the filesystem walk.
+
+`frontend_api_dir` can also name a single file such as `frontend/src/api.ts`.
+FastAPI route indexing also works without a frontend. For custom TypeScript
+wrappers, declare how their calls encode the path and method:
+
+```toml
+[bridge]
+enabled = true
+backend_framework = "fastapi"
+frontend_api_dir = "frontend/src/api.ts"
+frontend_base_path = "/api/v1"
+
+[bridge.frontend_wrappers]
+http = "path-options"          # http(path, { method: ... }), GET by default
+read = "get"                   # read(path, ...) always issues GET
+"command.send" = "request-object" # command.send({ path, method, ... })
+```
+
+With a single-file client, configured wrappers are also searched in the
+client's parent directory and its descendants. Wrapper keys match the
+callee as written. A wrapper edge requires a statically identifiable path
+and method. `frontend_base_path` is prepended to paths found through wrappers.
+
+For Linux deployment, `init` enables the `deployment` language group when it
+finds Shell scripts, systemd units, Compose manifests, or Dockerfiles. For an
+existing config, add `"deployment"` to `[index].languages` and include the
+deployment files in `[index].include`. Use `get_file_outline` for systemd
+directives and `get_neighbors` for activation, dependencies, and entry points.
+The deployment index reads source files on disk. A uniquely named Python
+script at an installed path is shown as a heuristic source link.
+
+To extend FastAPI traces to a Unix RPC agent, describe the transport and
+dispatcher in the project config:
+
+```toml
+[bridge.unix_rpc]
+socket_path = "/run/example/api.sock"
+client = "backend/protocol.py::native_call"
+handler_factory = "backend/app.py::create_app.endpoint"
+dispatcher = "agent/management.py::Controller.read"
+operation_parameter = "method"
+skip_when_true = "gated"
+```
+
+The first positional argument of the configured factory must identify the
+operation. The bridge follows literal equality branches in the configured
+dispatcher that return a single `self.method(…)` target. It can link to the
+declared socket unit when the socket path is indexed. The RPC edges describe
+the configured transport and inferred downstream code.
+
 ## Connecting an agent
 
 The server speaks MCP over stdio, so any MCP client can run it. Every path
@@ -321,6 +374,8 @@ using namespaces or function aliases, verify the target at the call site.
 For Python parameters with a simple class annotation, it can identify the
 method of that class, including a class imported under an alias. These targets
 are marked heuristic because subclasses can override a method at runtime.
+A call to a Python parameter can point to its statically identifiable default
+function. That edge is heuristic because callers can pass another callable.
 A qualified receiver alone cannot establish an exact same-file match.
 For deeper Python type inference, install the `semantic` extra
 (`python -m pip install -e ".[semantic]"` in this checkout) and set
@@ -384,8 +439,10 @@ it pulls in; `register_rest_route` becomes an endpoint too.
 
 *fastapi* (`indexer/bridge.py`) reads FastAPI route
 decorators into `endpoint` nodes — folding in `APIRouter(prefix=…)` and
-`include_router(…, prefix=…)` — and matches frontend request literals against
-them. Both sides are normalised (`/tasks/{task_id}` and `/tasks/${id}` both
+`include_router(…, prefix=…)`. It also reads `add_api_route` calls, including
+registrations in loops over literal route tables and simple handler factories.
+It matches frontend request paths against the resulting endpoints. Both sides
+are normalised (`/tasks/{task_id}` and `/tasks/${id}` both
 become `/tasks/:param`), so a page can be traced to the handler it hits.
 Disable it with `enabled = false` and the whole pass is skipped.
 
@@ -414,7 +471,7 @@ Two deliberate departures from the obvious design, both load-bearing:
   the importing file is skipped.
 
 The schema version lives in `PRAGMA user_version`. A normal build upgrades
-version 1 to version 2 and refreshes its parsed evidence.
+versions 1 and 2 to version 3 and refreshes their parsed evidence.
 
 ## Measuring agent tasks
 

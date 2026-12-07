@@ -19,8 +19,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import CONFIG_FILENAME, DEFAULT_EXCLUDE
-from .indexer.walker import compile_ignore, is_ignored, rel_posix
+from .config import CONFIG_FILENAME, DEFAULT_EXCLUDE, KNOWN_LANGUAGES
+from .indexer.walker import DEPLOYMENT_LANGUAGES, file_language, rel_posix, source_paths
 
 MAX_SCANNED_FILES = 20000
 FASTAPI_MARKERS = ("from fastapi", "import fastapi", "APIRouter(")
@@ -70,6 +70,7 @@ class Detected:
     python_roots: list[str] = field(default_factory=list)
     ts_roots: list[str] = field(default_factory=list)
     php_roots: list[str] = field(default_factory=list)
+    deployment_roots: list[str] = field(default_factory=list)
     fastapi: bool = False
     wordpress: bool = False
     frontend_api_dir: str | None = None
@@ -86,11 +87,13 @@ class Detected:
             languages.append("typescript")
         if self.php_files:
             languages.append("php")
+        if self.deployment_roots:
+            languages.append("deployment")
         return languages or ["python", "typescript"]
 
     @property
     def include(self) -> list[str]:
-        roots = [*self.python_roots, *self.ts_roots, *self.php_roots]
+        roots = [*self.python_roots, *self.ts_roots, *self.php_roots, *self.deployment_roots]
         return sorted(dict.fromkeys(roots)) or ["."]
 
     @property
@@ -98,7 +101,7 @@ class Detected:
         """The bridge pack that fits, if any: only one runs per project."""
         if self.wordpress:
             return "wordpress"
-        if self.fastapi and self.frontend_api_dir:
+        if self.fastapi:
             return "fastapi"
         return None
 
@@ -129,35 +132,29 @@ class InitResult:
 
 def detect(root: Path) -> Detected:
     """Guess include directories, languages and whether the bridge applies."""
-    patterns = compile_ignore(DEFAULT_EXCLUDE)
+    root = root.resolve()
     found = Detected()
     python_paths: list[str] = []
     ts_paths: list[str] = []
     php_paths: list[str] = []
-    scanned = 0
-
-    for path in sorted(root.rglob("*")):
-        if scanned >= MAX_SCANNED_FILES:
+    deployment_paths: list[str] = []
+    for scanned, path in enumerate(source_paths(root, ["."], KNOWN_LANGUAGES, DEFAULT_EXCLUDE)):
+        if scanned == MAX_SCANNED_FILES:
             break
-        if not path.is_file():
-            continue
         relative = rel_posix(path, root)
-        if is_ignored(relative, patterns):
-            continue
         suffix = path.suffix.lower()
         if suffix in (".py", ".pyi"):
-            scanned += 1
             python_paths.append(relative)
             if not found.fastapi and _mentions_fastapi(path):
                 found.fastapi = True
         elif suffix in (".ts", ".tsx"):
-            scanned += 1
             ts_paths.append(relative)
         elif suffix == ".php":
-            scanned += 1
             php_paths.append(relative)
             if not found.wordpress and _mentions(path, WORDPRESS_MARKERS):
                 found.wordpress = True
+        elif file_language(path) in DEPLOYMENT_LANGUAGES:
+            deployment_paths.append(relative)
 
     found.python_files = len(python_paths)
     found.ts_files = len(ts_paths)
@@ -165,6 +162,9 @@ def detect(root: Path) -> Detected:
     found.python_roots = _source_roots(python_paths, root)
     found.ts_roots = _source_roots(ts_paths, root)
     found.php_roots = _source_roots(php_paths, root)
+    found.deployment_roots = sorted(
+        {path.split("/", 1)[0] + "/" if "/" in path else path for path in deployment_paths}
+    )
     found.frontend_api_dir = _api_dir(found.ts_roots, root)
     return found
 
@@ -212,13 +212,16 @@ def _source_roots(paths: list[str], root: Path) -> list[str]:
 
 
 def _api_dir(ts_roots: list[str], root: Path) -> str | None:
-    """The frontend directory holding the HTTP client, if there is an obvious one."""
+    """Find a conventional API directory or single-file client."""
     for ts_root in ts_roots:
         base = ts_root.rstrip("/")
         for parent in (base, f"{base}/src"):
             for name in API_DIR_NAMES:
                 if (root / parent / name).is_dir():
-                    return f"{parent}/{name}/"
+                    return (Path(parent) / name).as_posix() + "/"
+            for name in ("api.ts", "api.tsx"):
+                if (root / parent / name).is_file():
+                    return (Path(parent) / name).as_posix()
     return None
 
 
@@ -233,9 +236,8 @@ def render_config(detected: Detected) -> str:
     # Only the fastapi pack reads frontend_api_dir; emitting it for wordpress
     # would be a dead setting inviting someone to wonder what it does.
     api_dir_line = ""
-    if framework != "wordpress":
-        api_dir = detected.frontend_api_dir or "frontend/src/api/"
-        api_dir_line = f'\nfrontend_api_dir = "{api_dir}"'
+    if framework == "fastapi" and detected.frontend_api_dir:
+        api_dir_line = f'\nfrontend_api_dir = "{detected.frontend_api_dir}"'
 
     return f"""\
 # Written by `codegraph init`. Edit freely -- nothing regenerates this.
@@ -302,12 +304,9 @@ def init_project(
         _apply_gitignore(root, _gitignore_entries(wanted), result)
 
     if detected.framework is None:
-        if detected.fastapi:
-            result.notes.append(
-                "FastAPI found but no frontend API directory; set [bridge] frontend_api_dir by hand"
-            )
-        else:
-            result.notes.append("no supported framework found; [bridge] left disabled")
+        result.notes.append("no supported framework found; [bridge] left disabled")
+    elif detected.framework == "fastapi" and not detected.frontend_api_dir:
+        result.notes.append("no frontend API client found; FastAPI handler indexing is enabled")
     return result
 
 

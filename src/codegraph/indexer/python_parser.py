@@ -9,6 +9,8 @@ never an exception.
 from __future__ import annotations
 
 import ast
+import symtable
+from contextlib import suppress
 
 from ..models import NodeBuilder, ParseResult, clip_docstring
 
@@ -46,12 +48,16 @@ def parse_python(rel_path: str, source: str) -> ParseResult:
         docstring=clip_docstring(ast.get_docstring(tree)),
     )
 
-    _Extractor(
+    extractor = _Extractor(
         builder,
         rel_path,
         module.local_id,
         is_package_init=rel_path.endswith("__init__.py"),
-    ).run(tree)
+    )
+    # Some files parse into an AST even when their bindings are invalid.
+    with suppress(SyntaxError, ValueError):
+        extractor.scopes[module.local_id] = symtable.symtable(source, rel_path, "exec")
+    extractor.run(tree)
     return builder.result
 
 
@@ -68,6 +74,8 @@ class _Extractor:
     ) -> None:
         self.b = builder
         self.parameter_types: dict[int, dict[str, str]] = {}
+        self.scopes: dict[int, symtable.SymbolTable] = {}
+        self.callable_bindings: dict[int, dict[str, str]] = {}
         self.rel_path = rel_path
         self.module_local = module_local
         self.is_package_init = is_package_init
@@ -184,6 +192,7 @@ class _Extractor:
         self._decorators(stmt, node.local_id)
         for default in [*stmt.args.defaults, *[d for d in stmt.args.kw_defaults if d is not None]]:
             self._calls_in(default, node.local_id)
+        self._bind_parameters(stmt, parent, node.local_id)
         annotated = {}
         for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs):
             hint = arg.annotation
@@ -231,6 +240,9 @@ class _Extractor:
                     line=getattr(base, "lineno", stmt.lineno),
                 )
         self._decorators(stmt, node.local_id)
+        self._bind_scope(stmt, parent, node.local_id)
+        if parent in self.callable_bindings:
+            self.callable_bindings[node.local_id] = self.callable_bindings[parent]
         self._body(
             stmt.body,
             parent=node.local_id,
@@ -322,6 +334,63 @@ class _Extractor:
 
     # ----------------------------------------------------------------- calls
 
+    def _bind_scope(
+        self,
+        stmt: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        parent: int | None,
+        owner: int,
+    ) -> symtable.SymbolTable | None:
+        enclosing = self.scopes.get(self.module_local if parent is None else parent)
+        if enclosing is not None:
+            for child in enclosing.get_children():
+                if child.get_name() == stmt.name and child.get_lineno() == stmt.lineno:
+                    self.scopes[owner] = child
+                    return child
+        return None
+
+    def _bind_parameters(
+        self, stmt: ast.FunctionDef | ast.AsyncFunctionDef, parent: int | None, owner: int
+    ) -> None:
+        scope = self._bind_scope(stmt, parent, owner)
+        if scope is None:
+            return
+        positional = stmt.args.posonlyargs + stmt.args.args
+        defaults = {
+            arg.arg: val
+            for arg, val in zip(
+                positional[len(positional) - len(stmt.args.defaults) :], stmt.args.defaults
+            )
+        }
+        defaults.update(
+            (arg.arg, val) for arg, val in zip(stmt.args.kwonlyargs, stmt.args.kw_defaults)
+        )
+        bindings: dict[str, str] = {}
+        inherited = self.callable_bindings.get(parent, {}) if parent is not None else {}
+        enclosing = self.scopes.get(parent) if parent is not None else None
+        for symbol in scope.get_symbols():
+            name = symbol.get_name()
+            if symbol.is_parameter():
+                default = defaults.get(name)
+                target = ""
+                if (
+                    isinstance(default, ast.Name)
+                    and not symbol.is_assigned()
+                    and (
+                        enclosing is None
+                        or (
+                            default.id in enclosing.get_identifiers()
+                            and enclosing.lookup(default.id).is_global()
+                        )
+                    )
+                ):
+                    target = default.id
+                bindings[name] = target
+            elif name in inherited and not symbol.is_global():
+                bindings[name] = (
+                    inherited[name] if symbol.is_free() and not symbol.is_assigned() else ""
+                )
+        self.callable_bindings[owner] = bindings
+
     def _calls_in(self, subtree: ast.AST, owner: int) -> None:
         """Record every call in ``subtree``, not descending into nested scopes."""
         for call in _iter_calls(subtree):
@@ -337,6 +406,11 @@ class _Extractor:
                     dst_full=full,
                     line=call.lineno,
                     receiver_type=receiver_type,
+                    binding_target=(
+                        self.callable_bindings.get(owner, {}).get(call.func.id)
+                        if isinstance(call.func, ast.Name)
+                        else None
+                    ),
                 )
 
     def _is_exported(self, name: str, *, top_level: bool) -> bool:

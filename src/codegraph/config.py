@@ -30,8 +30,9 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
     "**/vendor/**",
 )
 
-KNOWN_LANGUAGES = ("python", "typescript", "php")
+KNOWN_LANGUAGES = ("python", "typescript", "php", "deployment")
 KNOWN_FRAMEWORKS = ("fastapi", "wordpress")
+FRONTEND_WRAPPER_KINDS = ("get", "path-options", "request-object")
 
 
 class ConfigError(Exception):
@@ -61,10 +62,23 @@ class ServerConfig:
 
 
 @dataclass(slots=True)
+class UnixRPCConfig:
+    socket_path: str
+    client: str
+    handler_factory: str
+    dispatcher: str
+    operation_parameter: str = "method"
+    skip_when_true: str = ""
+
+
+@dataclass(slots=True)
 class BridgeConfig:
     enabled: bool = False
     backend_framework: str = "fastapi"
     frontend_api_dir: str | None = None
+    frontend_base_path: str = ""
+    frontend_wrappers: dict[str, str] = field(default_factory=dict)
+    unix_rpc: UnixRPCConfig | None = None
 
 
 @dataclass(slots=True)
@@ -181,7 +195,14 @@ def _build(raw: dict, path: Path) -> Config:
     bridge_raw = _section(raw, "bridge", where)
     _reject_unknown(
         bridge_raw,
-        {"enabled", "backend_framework", "frontend_api_dir"},
+        {
+            "enabled",
+            "backend_framework",
+            "frontend_api_dir",
+            "frontend_base_path",
+            "frontend_wrappers",
+            "unix_rpc",
+        },
         where,
         "[bridge]",
     )
@@ -195,6 +216,47 @@ def _build(raw: dict, path: Path) -> Config:
     frontend_api_dir = bridge_raw.get("frontend_api_dir")
     if frontend_api_dir is not None and not isinstance(frontend_api_dir, str):
         raise ConfigError(f"{where}: [bridge] frontend_api_dir must be a string")
+    frontend_base_path = _str(bridge_raw, "frontend_base_path", "", where, "[bridge]")
+    if frontend_base_path and not frontend_base_path.startswith("/"):
+        raise ConfigError(f"{where}: [bridge] frontend_base_path must start with '/'")
+    frontend_wrappers = _section(bridge_raw, "frontend_wrappers", where)
+    if not all(name and kind in FRONTEND_WRAPPER_KINDS for name, kind in frontend_wrappers.items()):
+        raise ConfigError(
+            f"{where}: [bridge.frontend_wrappers] values must be one of "
+            f"{', '.join(FRONTEND_WRAPPER_KINDS)}"
+        )
+    rpc_section = "[bridge.unix_rpc]"
+    rpc_raw = _section(bridge_raw, "unix_rpc", where)
+    rpc = None
+    if "unix_rpc" in bridge_raw:
+        _reject_unknown(
+            rpc_raw,
+            {
+                "socket_path",
+                "client",
+                "handler_factory",
+                "dispatcher",
+                "operation_parameter",
+                "skip_when_true",
+            },
+            where,
+            rpc_section,
+        )
+        rpc = UnixRPCConfig(
+            socket_path=_str(rpc_raw, "socket_path", "", where, rpc_section),
+            client=_str(rpc_raw, "client", "", where, rpc_section),
+            handler_factory=_str(rpc_raw, "handler_factory", "", where, rpc_section),
+            dispatcher=_str(rpc_raw, "dispatcher", "", where, rpc_section),
+            operation_parameter=_str(rpc_raw, "operation_parameter", "method", where, rpc_section),
+            skip_when_true=_str(rpc_raw, "skip_when_true", "", where, rpc_section),
+        )
+        if not rpc.socket_path.startswith("/") or not all(
+            "::" in name for name in (rpc.client, rpc.handler_factory, rpc.dispatcher)
+        ):
+            raise ConfigError(
+                f"{where}: {rpc_section} needs an absolute socket_path and qualified "
+                "client, handler_factory and dispatcher names (path.py::name)"
+            )
 
     return Config(
         project=ProjectConfig(root=root, db_path=db_path),
@@ -214,6 +276,9 @@ def _build(raw: dict, path: Path) -> Config:
             enabled=enabled,
             backend_framework=framework,
             frontend_api_dir=frontend_api_dir,
+            frontend_base_path=frontend_base_path,
+            frontend_wrappers=frontend_wrappers,
+            unix_rpc=rpc,
         ),
         source=path,
     )

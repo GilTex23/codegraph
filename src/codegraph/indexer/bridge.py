@@ -26,16 +26,16 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from ..config import Config
 from ..db import Database
+from .http_frontend import HTTP_METHODS
+from .http_frontend import find_api_calls as _find_api_calls
 from .resolver import python_module_keys
+from .unix_rpc import RPCGraph
 from .walker import read_source
 
-HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
-
-# A literal that plausibly names an API path.
-_PATH_LIKE = re.compile(r"^/[^\s?#]*(?:[?#].*)?$")
 _TEMPLATE_HOLE = re.compile(r"\$\{[^}]*\}")
 _PATH_PARAM = re.compile(r"\{[^}]*\}")
 
@@ -51,7 +51,7 @@ class BridgeStats:
     templates_matched: int = 0
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _Route:
     method: str
     path: str  # as written on the decorator
@@ -59,6 +59,8 @@ class _Route:
     line: int
     file_path: str
     router_var: str
+    handler_line: int | None
+    rpc_operation: str | None = None
 
 
 @dataclass(slots=True)
@@ -94,7 +96,8 @@ def run_bridge(db: Database, config: Config) -> BridgeStats:
         # Whatever a previous run of any framework pack wrote is regenerated
         # wholesale, so switching frameworks cannot leave orphans behind.
         conn.execute(
-            "DELETE FROM edges WHERE type IN ('handles', 'calls_api', 'renders') "
+            "DELETE FROM edges WHERE type IN ('handles', 'calls_api', 'renders', "
+            "'rpc_client', 'rpc_socket', 'rpc_handler') "
             "OR dst_id IN (SELECT id FROM nodes WHERE type IN ('endpoint', 'hook'))"
         )
         conn.execute("DELETE FROM nodes WHERE type IN ('endpoint', 'hook')")
@@ -111,7 +114,7 @@ def run_bridge(db: Database, config: Config) -> BridgeStats:
             return stats
 
         endpoints = _index_backend(db, config, stats)
-        if config.bridge.frontend_api_dir:
+        if config.bridge.frontend_api_dir or config.bridge.frontend_wrappers:
             _index_frontend(db, config, endpoints, stats)
 
     return stats
@@ -129,6 +132,7 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
     routers: dict[tuple[str, str], _Router] = {}
     inclusions: list[_Inclusion] = []
     routes: list[_Route] = []
+    rpc = RPCGraph.load(db, config)
 
     for rel_path in python_files:
         abs_path = config.root / rel_path
@@ -136,21 +140,27 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
             tree = ast.parse(read_source(abs_path), filename=rel_path)
         except (OSError, SyntaxError, ValueError):
             continue
-        _scan_fastapi_module(tree, rel_path, routers, inclusions, routes)
+        _scan_fastapi_module(tree, rel_path, routers, inclusions, routes, rpc)
 
     prefixes = _resolve_prefixes(routers, inclusions, _import_aliases(db))
 
     endpoints: list[_Endpoint] = []
-    for route in routes:
+    for route in dict.fromkeys(routes):
         prefix = prefixes.get((route.file_path, route.router_var), "")
         full_path = _join_path(prefix, route.path)
         file_id = python_files[route.file_path]
         node_id = _insert_endpoint(db, file_id, route, full_path)
         stats.endpoints += 1
+        if rpc is not None and route.rpc_operation:
+            rpc.connect(db, node_id, route.rpc_operation, route.line)
         endpoints.append(
             _Endpoint(node_id=node_id, method=route.method, normalized=_normalize_path(full_path))
         )
-        handler_id = _handler_node_id(db, file_id, route.handler, route.line)
+        handler_id = (
+            _handler_node_id(db, file_id, route.handler, route.handler_line)
+            if route.handler_line is not None
+            else None
+        )
         db.conn.execute(
             "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
             "confidence) VALUES (?, ?, ?, ?, 'handles', ?, ?, 'exact')",
@@ -174,14 +184,206 @@ def _scan_fastapi_module(
     routers: dict[tuple[str, str], _Router],
     inclusions: list[_Inclusion],
     routes: list[_Route],
+    rpc: RPCGraph | None,
 ) -> None:
     for stmt in ast.walk(tree):
         if isinstance(stmt, ast.Assign | ast.AnnAssign):
             _scan_router_assignment(stmt, rel_path, routers)
         elif isinstance(stmt, ast.Call):
             _scan_include_router(stmt, rel_path, inclusions)
-        elif isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
-            _scan_route_decorators(stmt, rel_path, routes)
+    _scan_route_block(tree.body, rel_path, routers, routes, {}, {}, rpc)
+
+
+_Function = ast.FunctionDef | ast.AsyncFunctionDef
+_MAX_ROUTE_LOOP = 256
+
+
+def _static_route_value(node: ast.AST | None, values: dict[str, object]) -> object:
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str | bool) else None
+    if isinstance(node, ast.Name):
+        return values.get(node.id)
+    if isinstance(node, ast.Tuple | ast.List):
+        return tuple(_static_route_value(item, values) for item in node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_route_value(node.left, values)
+        right = _static_route_value(node.right, values)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+    return None
+
+
+def _route_argument(call: ast.Call, index: int, name: str) -> ast.expr | None:
+    return next(
+        (kw.value for kw in call.keywords if kw.arg == name),
+        call.args[index] if len(call.args) > index else None,
+    )
+
+
+def _start_line(function: _Function) -> int:
+    return min((d.lineno for d in function.decorator_list), default=function.lineno)
+
+
+def _bind_route_value(target: ast.expr, value: object, values: dict[str, object]) -> None:
+    if isinstance(target, ast.Name):
+        values[target.id] = value
+    elif isinstance(target, ast.Tuple | ast.List):
+        items = value if isinstance(value, tuple) and len(value) == len(target.elts) else ()
+        for index, child in enumerate(target.elts):
+            _bind_route_value(child, items[index] if items else None, values)
+
+
+def _scan_route_block(
+    statements: list[ast.stmt],
+    path: str,
+    routers: dict[tuple[str, str], _Router],
+    routes: list[_Route],
+    values: dict[str, object],
+    functions: dict[str, _Function],
+    rpc: RPCGraph | None,
+    loop_budget: int = _MAX_ROUTE_LOOP,
+) -> None:
+    values = values.copy()
+    functions = functions.copy()
+    for stmt in statements:
+        if isinstance(stmt, _Function):
+            _scan_route_decorators(stmt, path, routes, values)
+            functions[stmt.name] = stmt
+            scoped = values.copy()
+            args = stmt.args
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+                if arg is not None:
+                    scoped.pop(arg.arg, None)
+            _scan_route_block(stmt.body, path, routers, routes, scoped, functions, rpc, loop_budget)
+        elif isinstance(stmt, ast.Assign | ast.AnnAssign):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            value = _static_route_value(stmt.value, values)
+            for target in targets:
+                _bind_route_value(target, value, values)
+                if isinstance(target, ast.Name):
+                    functions.pop(target.id, None)
+        elif isinstance(stmt, ast.For):
+            items = _static_route_value(stmt.iter, values)
+            if not isinstance(items, tuple) or len(items) > loop_budget:
+                items = (None,)
+            scoped = values.copy()
+            for item in items:
+                _bind_route_value(stmt.target, item, scoped)
+                _scan_route_block(
+                    stmt.body,
+                    path,
+                    routers,
+                    routes,
+                    scoped,
+                    functions,
+                    rpc,
+                    loop_budget // max(1, len(items)),
+                )
+            _scan_route_block(
+                stmt.orelse,
+                path,
+                routers,
+                routes,
+                scoped,
+                functions,
+                rpc,
+                loop_budget,
+            )
+            _bind_route_value(stmt.target, None, values)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            _scan_route_registration(stmt.value, path, routers, routes, values, functions, rpc)
+        else:
+            for child in (stmt, *getattr(stmt, "handlers", ()), *getattr(stmt, "cases", ())):
+                for field in ("body", "orelse", "finalbody"):
+                    if body := getattr(child, field, None):
+                        _scan_route_block(
+                            body, path, routers, routes, values, functions, rpc, loop_budget
+                        )
+
+
+def _registered_handler(expr: ast.expr | None, functions: dict[str, _Function]) -> _Function | None:
+    if isinstance(expr, ast.Name):
+        return functions.get(expr.id)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        factory = functions.get(expr.func.id)
+        if factory and isinstance(factory.body[-1], ast.Return):
+            returned = factory.body[-1].value
+            if isinstance(returned, ast.Name):
+                return next(
+                    (
+                        stmt
+                        for stmt in factory.body
+                        if isinstance(stmt, _Function) and stmt.name == returned.id
+                    ),
+                    None,
+                )
+    return None
+
+
+def _scan_route_registration(
+    call: ast.Call,
+    file_path: str,
+    routers: dict[tuple[str, str], _Router],
+    routes: list[_Route],
+    values: dict[str, object],
+    functions: dict[str, _Function],
+    rpc: RPCGraph | None,
+) -> None:
+    if _short_name(call.func) != "add_api_route":
+        return
+    router = _receiver_name(call.func)
+    if router is None or (file_path, router) not in routers:
+        return
+    path = _static_route_value(_route_argument(call, 0, "path"), values)
+    method_arg = _route_argument(call, len(call.args), "methods")
+    methods = _static_route_value(method_arg, values) if method_arg else ("GET",)
+    if not isinstance(path, str) or not isinstance(methods, tuple):
+        return
+    expr = _route_argument(call, 1, "endpoint")
+    target = _registered_handler(expr, functions)
+    handler = target.name if target else (_short_name(expr) if expr else None) or "?"
+    operation = _rpc_operation(expr, file_path, functions, values, rpc)
+    for method in methods:
+        if isinstance(method, str) and method.lower() in HTTP_METHODS:
+            routes.append(
+                _Route(
+                    method.upper(),
+                    path,
+                    handler,
+                    call.lineno,
+                    file_path,
+                    router,
+                    _start_line(target) if target else None,
+                    operation,
+                )
+            )
+
+
+def _rpc_operation(
+    expr: ast.expr | None,
+    path: str,
+    functions: dict[str, _Function],
+    values: dict[str, object],
+    rpc: RPCGraph | None,
+) -> str | None:
+    if (
+        rpc is None
+        or path != rpc.factory_file
+        or not isinstance(expr, ast.Call)
+        or not expr.args
+        or not isinstance(expr.func, ast.Name)
+    ):
+        return None
+    factory = functions.get(expr.func.id)
+    if factory is None or _start_line(factory) != rpc.factory_line:
+        return None
+    if rpc.skip_when_true and any(
+        kw.arg == rpc.skip_when_true and _static_route_value(kw.value, values) is not False
+        for kw in expr.keywords
+    ):
+        return None
+    operation = _static_route_value(expr.args[0], values)
+    return operation if isinstance(operation, str) and operation else None
 
 
 def _scan_router_assignment(
@@ -228,7 +430,7 @@ def _scan_include_router(call: ast.Call, rel_path: str, inclusions: list[_Inclus
 
 
 def _scan_route_decorators(
-    stmt: ast.FunctionDef | ast.AsyncFunctionDef, rel_path: str, routes: list[_Route]
+    stmt: _Function, rel_path: str, routes: list[_Route], values: dict[str, object]
 ) -> None:
     for decorator in stmt.decorator_list:
         if not isinstance(decorator, ast.Call):
@@ -239,8 +441,8 @@ def _scan_route_decorators(
         router_var = _receiver_name(func)
         if router_var is None:
             continue
-        path = _string_keyword(decorator, "path") or _first_string_argument(decorator)
-        if path is None:
+        path = _static_route_value(_route_argument(decorator, 0, "path"), values)
+        if not isinstance(path, str):
             continue
         routes.append(
             _Route(
@@ -250,6 +452,7 @@ def _scan_route_decorators(
                 line=getattr(decorator, "lineno", stmt.lineno),
                 file_path=rel_path,
                 router_var=router_var,
+                handler_line=_start_line(stmt),
             )
         )
 
@@ -364,7 +567,7 @@ def _insert_endpoint(db: Database, file_id: int, route: _Route, full_path: str) 
 def _handler_node_id(db: Database, file_id: int, name: str, line: int) -> int | None:
     row = db.conn.execute(
         "SELECT id FROM nodes WHERE file_id = ? AND name = ? AND type IN ('function','method') "
-        "ORDER BY abs(line_start - ?) LIMIT 1",
+        "AND line_start = ? LIMIT 1",
         (file_id, name, line),
     ).fetchone()
     return int(row["id"]) if row else None
@@ -376,21 +579,34 @@ def _handler_node_id(db: Database, file_id: int, name: str, line: int) -> int | 
 def _index_frontend(
     db: Database, config: Config, endpoints: list[_Endpoint], stats: BridgeStats
 ) -> None:
-    api_dir = (config.bridge.frontend_api_dir or "").strip("/")
+    api_dir = PurePosixPath((config.bridge.frontend_api_dir or "").replace("\\", "/")).as_posix()
+    if api_dir == ".":
+        api_dir = ""
+    wrapper_dir = api_dir
+    if PurePosixPath(api_dir).suffix in (".ts", ".tsx"):
+        wrapper_dir = api_dir.rpartition("/")[0]
     rows = db.conn.execute(
         "SELECT id, path, language FROM files WHERE language IN ('typescript', 'tsx')"
     ).fetchall()
 
     for row in rows:
         rel_path: str = row["path"]
-        if api_dir and not rel_path.startswith(api_dir + "/") and rel_path != api_dir:
+        direct = bool(config.bridge.frontend_api_dir) and (
+            not api_dir or rel_path == api_dir or rel_path.startswith(api_dir + "/")
+        )
+        wrappers = config.bridge.frontend_wrappers
+        if wrapper_dir and not rel_path.startswith(wrapper_dir + "/"):
+            wrappers = {}
+        if not direct and not wrappers:
             continue
         abs_path = config.root / rel_path
         try:
             source = read_source(abs_path)
         except OSError:
             continue
-        for method, raw_path, line in _find_api_calls(source, row["language"]):
+        for method, raw_path, line in _find_api_calls(
+            source, row["language"], wrappers, config.bridge.frontend_base_path, direct=direct
+        ):
             stats.api_calls += 1
             src_id = _enclosing_node_id(db, row["id"], line)
             if src_id is None:
@@ -411,59 +627,6 @@ def _index_frontend(
             )
             if match:
                 stats.api_calls_matched += 1
-
-
-def _find_api_calls(source: str, language: str) -> list[tuple[str | None, str, int]]:
-    """``client.get('/tasks')`` / ``fetch(`/tasks/${id}`)`` -> (METHOD, path, line)."""
-    from .ts_parser import parse_tree  # local import: keeps grammar loading lazy
-
-    kind = "tsx" if language == "tsx" else "typescript"
-    tree, data = parse_tree(kind, source.encode("utf-8"))
-
-    found: list[tuple[str | None, str, int]] = []
-    stack = [tree.root_node]
-    while stack:
-        node = stack.pop()
-        for child in node.named_children:
-            stack.append(child)
-        if node.type != "call_expression":
-            continue
-        callee = node.child_by_field_name("function")
-        arguments = node.child_by_field_name("arguments")
-        if callee is None or arguments is None:
-            continue
-        method = _http_method_of(callee, data)
-        if method is None:
-            continue
-        for argument in arguments.named_children:
-            literal = _string_literal(argument, data)
-            if literal and _PATH_LIKE.match(literal):
-                found.append((method or None, literal, node.start_point[0] + 1))
-                break
-    return found
-
-
-def _http_method_of(callee, data: bytes) -> str | None:
-    """Returns the HTTP verb, ``''`` for a generic fetch, ``None`` if not a request."""
-    text = data[callee.start_byte : callee.end_byte].decode("utf-8", "replace")
-    tail = text.rsplit(".", 1)[-1]
-    if tail.lower() in HTTP_METHODS:
-        return tail.upper()
-    if tail in ("fetch", "request"):
-        return ""
-    return None
-
-
-def _string_literal(node, data: bytes) -> str | None:
-    if node.type == "string":
-        fragment = next((c for c in node.named_children if c.type == "string_fragment"), None)
-        if fragment is None:
-            return ""
-        return data[fragment.start_byte : fragment.end_byte].decode("utf-8", "replace")
-    if node.type == "template_string":
-        text = data[node.start_byte : node.end_byte].decode("utf-8", "replace")
-        return text.strip("`")
-    return None
 
 
 def _enclosing_node_id(db: Database, file_id: int, line: int) -> int | None:
@@ -565,14 +728,6 @@ def _string_keyword(call: ast.Call, name: str) -> str | None:
         value = keyword.value
         if keyword.arg == name and isinstance(value, ast.Constant) and isinstance(value.value, str):
             return value.value
-    return None
-
-
-def _first_string_argument(call: ast.Call) -> str | None:
-    if call.args and isinstance(call.args[0], ast.Constant):
-        value = call.args[0].value
-        if isinstance(value, str):
-            return value
     return None
 
 

@@ -8,6 +8,7 @@ from codegraph.config import Config, load_config
 from codegraph.db import Database
 from codegraph.indexer import build
 from codegraph.indexer.bridge import _find_api_calls, _normalize_path
+from codegraph.server.tools import GraphTools
 from helpers import edge_rows, find_edge
 
 
@@ -157,3 +158,49 @@ def test_path_normalisation_is_style_agnostic():
     assert _normalize_path("/tasks/") == "/tasks"
     assert _normalize_path("/tasks//sub") == "/tasks/sub"
     assert _normalize_path("/") == "/"
+
+
+def test_programmatic_routes_trace_to_ui_calls(tmp_path: Path):
+    (tmp_path / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        'PREFIX = "/api/v1"\n'
+        'ROUTES = (("GET", "/status", "status.get"), ("PUT", "/dns", "dns.replace"))\n'
+        "def app_factory():\n"
+        "    app = FastAPI()\n"
+        '    @app.get(PREFIX + "/setup")\n'
+        "    def setup(): pass\n"
+        "    def endpoint(operation):\n"
+        "        def handler(): return operation\n"
+        "        return handler\n"
+        "    for verb, path, operation in ROUTES:\n"
+        "        app.add_api_route(PREFIX + path, endpoint(operation), methods=[verb])\n"
+        '    app.add_api_route(path="/dns", endpoint=setup, include_in_schema=False)\n'
+        "    return app\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "api.ts").write_text("export const client = {}", encoding="utf-8")
+    (tmp_path / "panel.ts").write_text(
+        "const path = '/dns';\n"
+        "export function refresh() { return read('/status'); }\n"
+        "export function save() { return command.send({path, method: 'PUT'}); }\n"
+        "export function dynamic(path: string) { return command.send({path, method: 'PUT'}); }\n",
+        encoding="utf-8",
+    )
+    config = load_config(cwd=tmp_path)
+    config.bridge.enabled = True
+    config.bridge.frontend_api_dir = "api.ts"
+    config.bridge.frontend_base_path = "/api/v1"
+    config.bridge.frontend_wrappers = {"read": "get", "command.send": "request-object"}
+
+    summary = build(config)
+    assert summary.parse_errors == []
+    assert summary.bridge.endpoints == summary.bridge.handled == 4
+    assert summary.bridge.api_calls == summary.bridge.api_calls_matched == 2
+    tools = GraphTools(config)
+    try:
+        assert "<- frontend refresh" in tools.trace_endpoint("GET /api/v1/status")
+        trace = tools.trace_endpoint("PUT /api/v1/dns")
+        assert "handler: handler  app.py:9" in trace
+        assert "<- frontend save" in trace
+    finally:
+        tools.close()

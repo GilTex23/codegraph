@@ -24,6 +24,12 @@ NODE_TYPES = (
     "component",
     "endpoint",
     "hook",
+    "unit",
+    "script",
+    "image",
+    "service",
+    "directive",
+    "command",
 )
 
 # Edge types.  'handles' / 'calls_api' come from the HTTP bridge pass.
@@ -76,6 +82,7 @@ class Edge:
     line: int | None = None
     dst_full: str | None = None
     receiver_type: str | None = None  # simple class annotation on a Python receiver
+    binding_target: str | None = None  # local callable's default, or "" if unknown
 
 
 @dataclass(slots=True)

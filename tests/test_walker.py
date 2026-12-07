@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from codegraph.config import DEFAULT_EXCLUDE
 from codegraph.indexer.walker import compile_ignore, is_ignored, rel_posix, walk
+from codegraph.init_project import detect
 
 
 def matches(pattern: str, path: str) -> bool:
@@ -90,6 +95,21 @@ def test_oversized_files_are_skipped_with_a_reason(tmp_path: Path):
     assert found == []
     assert len(skipped) == 1
     assert "max_file_size_kb" in skipped[0].reason
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git is required")
+def test_init_and_build_follow_git_ignores(tmp_path: Path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("/.tooling/\n*.py\n!new.py\n", encoding="utf-8")
+    (tmp_path / ".tooling").mkdir()
+    for path in ("tracked.py", "new.py", "ignored.py", ".tooling/local.py"):
+        (tmp_path / path).write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", "tracked.py"], cwd=tmp_path, check=True)
+
+    assert detect(tmp_path).python_files == 2
+    files, skipped = walk(tmp_path, ["."], ["python"], DEFAULT_EXCLUDE)
+    assert [file.path for file in files] == ["new.py", "tracked.py"]
+    assert skipped == []
 
 
 def test_content_is_newline_normalised(tmp_path: Path):

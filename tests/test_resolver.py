@@ -43,6 +43,35 @@ def test_branch_4_unknown_name_stays_unresolved_but_keeps_dst_name(graph: Databa
     assert edge["dst_name"] == "APIRouter"
 
 
+def test_python_callable_parameter_uses_lexical_binding(tmp_path: Path):
+    (tmp_path / "transport.py").write_text(
+        "def native_call(): pass\nclass Unrelated:\n    def transport(self): pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from transport import native_call as default_transport\n"
+        "def factory(transport=default_transport):\n"
+        "    def dispatch(): return transport()\n"
+        "    def override(transport): return transport()\n"
+        "    return dispatch, override\n"
+        "def changed(transport=default_transport):\n"
+        "    transport = something_else\n"
+        "    return transport()\n",
+        encoding="utf-8",
+    )
+    config = load_config(cwd=tmp_path)
+    build(config)
+    build(config)
+
+    with Database.open_readonly(config.db_path) as graph:
+        rows = calls(graph)
+        edge = find_edge(rows, "dispatch", "transport")
+        assert edge["dst_node_name"] == "native_call"
+        assert edge["confidence"] == "heuristic"
+        assert find_edge(rows, "override", "transport")["resolved"] == 0
+        assert find_edge(rows, "changed", "transport")["resolved"] == 0
+
+
 def test_every_unresolved_edge_still_names_its_target(graph: Database):
     rows = graph.conn.execute(
         "SELECT count(*) FROM edges WHERE resolved = 0 AND (dst_name IS NULL OR dst_name = '')"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import subprocess
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,14 +27,29 @@ LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".ts": "typescript",
     ".tsx": "tsx",
     ".php": "php",
+    ".sh": "shell",
+    ".service": "systemd",
+    ".socket": "systemd",
+    ".timer": "systemd",
 }
 
-# config language name -> the file.language values it enables
-SUFFIXES_BY_LANGUAGE: dict[str, tuple[str, ...]] = {
-    "python": (".py", ".pyi"),
-    "typescript": (".ts", ".tsx"),
-    "php": (".php",),
+DEPLOYMENT_LANGUAGES = frozenset({"shell", "systemd", "compose", "dockerfile"})
+COMPOSE_FILENAMES = {
+    f"{stem}.{suffix}"
+    for stem in ("compose", "compose.override", "docker-compose", "docker-compose.override")
+    for suffix in ("yaml", "yml")
 }
+
+
+def file_language(path: Path) -> str:
+    name = path.name.lower()
+    if name in COMPOSE_FILENAMES:
+        return "compose"
+    if name == "dockerfile" or (
+        name.startswith("dockerfile.") and not name.endswith(".dockerignore")
+    ):
+        return "dockerfile"
+    return LANGUAGE_BY_SUFFIX.get(path.suffix.lower(), "")
 
 
 @dataclass(slots=True)
@@ -136,11 +152,56 @@ def _include_roots(root: Path, include: Iterable[str]) -> list[Path]:
     return roots
 
 
-def _wanted_suffixes(languages: Iterable[str]) -> set[str]:
-    suffixes: set[str] = set()
-    for language in languages:
-        suffixes.update(SUFFIXES_BY_LANGUAGE.get(language, ()))
-    return suffixes
+def source_paths(
+    root: Path, include: Iterable[str], languages: Iterable[str], exclude: Iterable[str]
+) -> Iterator[Path]:
+    """Discover sources in a working tree or fall back to a filesystem walk."""
+    roots = _include_roots(root, include)
+    selected = set(languages)
+    if "typescript" in selected:
+        selected.add("tsx")
+    if "deployment" in selected:
+        selected.update(DEPLOYMENT_LANGUAGES)
+    patterns = compile_ignore(exclude)
+    git_paths = _git_paths(root)
+    if git_paths is not None:
+        for relative in git_paths:
+            path = root / relative
+            if file_language(path) not in selected:
+                continue
+            if not any(path == start or path.is_relative_to(start) for start in roots):
+                continue
+            if is_ignored(relative, patterns) or any(
+                is_ignored(parent.as_posix(), patterns)
+                for parent in Path(relative).parents
+                if parent != Path(".")
+            ):
+                continue
+            if path.is_file():
+                yield path
+        roots = [start for start in roots if not start.is_relative_to(root)]
+    for start in roots:
+        yield from _iter_candidates(start, root, patterns, selected)
+
+
+def _git_paths(root: Path) -> list[str] | None:
+    # Git supplies its own nested ignores, negations, and local excludes.
+    # Keep tracked files even when a later ignore rule matches them.
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    return sorted(set(result.stdout.split("\0")) - {""})
 
 
 def walk(
@@ -155,41 +216,38 @@ def walk(
     Returns the files plus the ones deliberately skipped (too large, unreadable).
     """
     root = root.resolve()
-    patterns = compile_ignore(exclude)
-    suffixes = _wanted_suffixes(languages)
     max_bytes = max_file_size_kb * 1024
 
     found: dict[str, DiscoveredFile] = {}
     skipped: list[SkippedFile] = []
 
-    for start in _include_roots(root, include):
-        for abs_path in _iter_candidates(start, root, patterns, suffixes):
-            rel = rel_posix(abs_path, root)
-            if rel in found:
-                continue
-            try:
-                stat = abs_path.stat()
-            except OSError as exc:
-                skipped.append(SkippedFile(rel, f"cannot stat: {exc}"))
-                continue
-            if stat.st_size > max_bytes:
-                skipped.append(
-                    SkippedFile(rel, f"larger than max_file_size_kb ({stat.st_size // 1024} KB)")
-                )
-                continue
-            try:
-                content = read_source(abs_path)
-            except OSError as exc:
-                skipped.append(SkippedFile(rel, f"cannot read: {exc}"))
-                continue
-            found[rel] = DiscoveredFile(
-                path=rel,
-                abs_path=abs_path,
-                language=LANGUAGE_BY_SUFFIX[abs_path.suffix.lower()],
-                content=content,
-                content_hash=hash_text(content),
-                size_bytes=len(content.encode("utf-8")),
+    for abs_path in source_paths(root, include, languages, exclude):
+        rel = rel_posix(abs_path, root)
+        if rel in found:
+            continue
+        try:
+            stat = abs_path.stat()
+        except OSError as exc:
+            skipped.append(SkippedFile(rel, f"cannot stat: {exc}"))
+            continue
+        if stat.st_size > max_bytes:
+            skipped.append(
+                SkippedFile(rel, f"larger than max_file_size_kb ({stat.st_size // 1024} KB)")
             )
+            continue
+        try:
+            content = read_source(abs_path)
+        except OSError as exc:
+            skipped.append(SkippedFile(rel, f"cannot read: {exc}"))
+            continue
+        found[rel] = DiscoveredFile(
+            path=rel,
+            abs_path=abs_path,
+            language=file_language(abs_path),
+            content=content,
+            content_hash=hash_text(content),
+            size_bytes=len(content.encode("utf-8")),
+        )
 
     return sorted(found.values(), key=lambda f: f.path), skipped
 
@@ -198,10 +256,10 @@ def _iter_candidates(
     start: Path,
     root: Path,
     patterns: list[re.Pattern[str]],
-    suffixes: set[str],
+    languages: set[str],
 ) -> Iterator[Path]:
     if start.is_file():
-        if start.suffix.lower() in suffixes and not is_ignored(rel_posix(start, root), patterns):
+        if file_language(start) in languages and not is_ignored(rel_posix(start, root), patterns):
             yield start
         return
 
@@ -218,7 +276,7 @@ def _iter_candidates(
 
         for name in filenames:
             file_path = current / name
-            if file_path.suffix.lower() not in suffixes:
+            if file_language(file_path) not in languages:
                 continue
             if is_ignored(rel_posix(file_path, root), patterns):
                 continue
