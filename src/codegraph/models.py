@@ -39,6 +39,16 @@ NODE_TYPES = (
     "config_key",
 )
 
+DATA_NODE_TYPES = (
+    "orm_column",
+    "orm_table",
+    "sqlite_table",
+    "state_file",
+    "config_file",
+    "config_key",
+)
+DERIVED_NODE_TYPES = (*DATA_NODE_TYPES, "operation", "hook", "endpoint")
+
 # Edge types.  'handles' / 'calls_api' come from the HTTP bridge pass.
 EDGE_TYPES = (
     "calls",

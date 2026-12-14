@@ -120,7 +120,8 @@ def inputs(config, files):
         asdict(config.bridge),
         [(str(path), text) for path, text in aliases.items()],
         parser_key,
-        [(f.path, f.content_hash, f.language) for f in files],
     ]
+    settings_key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    payload = [settings_key, [(f.path, f.content_hash, f.language) for f in files]]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-    return digest, aliases, parser_key
+    return digest, aliases, parser_key, settings_key

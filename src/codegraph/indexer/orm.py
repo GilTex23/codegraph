@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ..db import Database
-from .evidence import Evidence, PythonEvidence, call_name, guarded
+from .evidence import Evidence, PythonEvidence, call_name
 
 
 @dataclass
@@ -110,7 +110,7 @@ def index_orm(db: Database, python: PythonEvidence):
             if isinstance(arg.annotation, ast.Name) and arg.annotation.id in symbols:
                 instances[arg.arg] = symbols[arg.annotation.id]
             symbols.pop(arg.arg, None)
-        for node, condition in guarded(fn.body):
+        for node, condition in python.facts(owner):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:

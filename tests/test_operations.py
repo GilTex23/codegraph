@@ -150,6 +150,19 @@ poll_operation = "jobs.get"
     finally:
         tools.close()
 
+    ui = tmp_path / "ui.ts"
+    original = ui.read_text(encoding="utf-8")
+    for route, expected in [("unrelated", 0), ("operations", 1)]:
+        ui.write_text("\n" + original.replace("operations", route), encoding="utf-8")
+        assert build(config).selective
+        with Database.open_readonly(config.db_path) as db:
+            rows = db.conn.execute("SELECT line FROM edges WHERE type='operation_ui'").fetchall()
+            assert [r["line"] for r in rows] == [3] * expected
+            assert (
+                db.conn.execute("SELECT count(*) FROM nodes WHERE type='operation'").fetchone()[0]
+                == 1
+            )
+
     output = tmp_path / "graph.html"
     assert (
         main(

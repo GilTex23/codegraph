@@ -43,7 +43,8 @@ evaluation tools. Regression tests and timing checks belong with each change.
 | 2–4 | Regression fixtures for the eight failures below, reusable source snapshots and Python ASTs, fast unchanged builds, quality reports and explicit MCP updates. | Broaden equivalence fixtures, distinguish standard library from other external calls and measure per-language precision. Jedi builds still run analysis each time. |
 | 5–7 | Common typed receivers, JSX, callbacks, React context, multiple FastAPI mounts and HTTP wrapper forwarding. | Interface dispatch, complex hooks, router paths and dynamic state still need more evidence. |
 | 8–10 | Compact explanation queries, exact route priority, initial ORM fields and access links, versioned usage details and evaluation metrics. | Complete cross-layer traces, evaluate ranking and run controlled agent comparisons. |
-| 11–12 | Initial edit timings below. | Evaluate selective invalidation against full builds. Automatic refresh and new language support remain deferred. |
+| 11 | Selective resolution for edits that preserve bindings, with separate frontend and backend reuse. | Broader invalidation after declaration changes and automatic refresh remain deferred. |
+| 12 | On demand. | Expand language coverage with representative fixtures. |
 
 The following runs used temporary graphs before the React forwarding changes. The unchanged column is the
 median of three builds. For the edit, one Python file received a comment
@@ -75,6 +76,43 @@ Symbol indexing, wrapper discovery, call analysis and test references reuse
 the same Tree-sitter tree and repaired source buffer within a build. The cache
 limits retained input buffers to 4 MiB. Native tree memory is additional.
 
+
+## Incremental indexing checkpoint · 2026-12-14
+
+Stage 11 now uses a conservative fast path. For each changed file the
+indexer compares the declarations, imports, re-exports and base classes
+with their previous snapshot. When these match, it resolves the edited
+files and the incoming links whose targets were replaced. Other symbol
+links remain intact. The resolver falls back to a project-wide pass for
+structural changes, changed settings or tools, uncertain parses, optional
+Jedi analysis, WordPress and batches of more than 128 files.
+
+For TypeScript-only edits the backend routes, operations and data links
+survive. The indexer refreshes frontend calls, polling clients and tests.
+For Python-only edits, it rematches client requests against newly extracted
+routes and reruns the backend passes. Data, ORM, operation and test analysis
+share one traversal of each Python function during a build.
+
+With three consecutive simulated Python edits, the median build time fell
+from 1.909 s to 0.805 s on Kvazar and from 2.318 s to 1.210 s on the
+scheduler. The edits added a module-level call without changing declarations.
+
+A separate [offline benchmark](benchmarks/index_eval.py) checked each edit
+against a fresh full build, including duplicate edges, source locations,
+confidence, evidence, imports, diagnostics and bridge totals. All 12 comparisons
+matched. The table shows medians of three trials per scenario. Counts cover
+the static resolver only. These timings depend on the machine and edit.
+
+| Project | Edited file | Edit time | Static edges checked / full |
+| --- | --- | ---: | ---: |
+| Kvazar Legacy | `agent/kvazar_agent/__main__.py` | 0.855 s | 311 / 16,181 |
+| Kvazar Legacy | `frontend/src/access.tsx` | 0.404 s | 115 / 16,181 |
+| Production Scheduler | `backend/app/api/analytics.py` | 0.998 s | 309 / 24,521 |
+| Production Scheduler | `frontend/src/App.tsx` | 0.320 s | 127 / 24,521 |
+
+The next performance question is whether backend data analysis can reuse
+facts across Python edits without losing cross-file evidence. Query-time
+refresh remains an open decision.
 
 ## 1. Keep project dependencies intact
 

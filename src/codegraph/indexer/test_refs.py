@@ -8,17 +8,24 @@ from collections import defaultdict
 from ..config import Config
 from ..db import Database
 from .bridge import _normalize_path
-from .evidence import Evidence, PythonEvidence, call_name, guarded
+from .evidence import Evidence, PythonEvidence, call_name
 from .http_frontend import HTTP_METHODS, find_api_calls
 from .operations import is_test_path
 from .walker import hash_text, read_source
 
 
-def index_test_references(db: Database, config: Config, python: PythonEvidence) -> None:
+def index_test_references(db: Database, config: Config, python: PythonEvidence | None) -> None:
     files = db.conn.execute(
         "SELECT id,path,language,content_hash FROM files ORDER BY path"
     ).fetchall()
     test_files = {file["id"] for file in files if is_test_path(file["path"])}
+    if python is None:
+        # A frontend-only build preserved every Python test edge.
+        test_files.intersection_update(
+            f["id"] for f in files if f["language"] in ("typescript", "tsx")
+        )
+    if not test_files:
+        return
     for row in db.conn.execute(
         "SELECT e.src_id,e.dst_id,e.line,e.dst_name,s.file_id,t.file_id AS target_file "
         "FROM edges e JOIN nodes s ON s.id=e.src_id JOIN nodes t ON t.id=e.dst_id "
@@ -37,11 +44,11 @@ def index_test_references(db: Database, config: Config, python: PythonEvidence) 
         routes[(method, _normalize_path(node["name"]))].append(node["id"])
     if not routes:
         return
-    for owner, fn in python.functions.items():
+    for owner in python.functions if python else ():
         file_id = python.symbols[owner]["file_id"]
         if file_id not in test_files:
             continue
-        for node, condition in guarded(fn.body):
+        for node, condition in python.facts(owner):
             if isinstance(node, ast.Call) and call_name(node).lower() in HTTP_METHODS and node.args:
                 literal = node.args[0]
                 if isinstance(literal, ast.Constant) and isinstance(literal.value, str):

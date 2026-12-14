@@ -84,7 +84,18 @@ restore them separately from the application's pinned requirements.
 
 Builds reuse unchanged files by hash. With unchanged inputs and static
 analysis, a repeat build also skips resolution, bridges and enrichment.
-Use `--verbose` for phase timings and `--full` for a clean rebuild.
+For body edits that preserve declarations, imports and inheritance, the
+resolver checks outgoing links in edited files and incoming links to their
+replaced nodes. TypeScript-only edits can keep backend routes and data
+relationships. Python-only edits can reuse client request locations while
+matching them against the new backend routes.
+
+Adding or removing files, changing bindings or settings, editing a file with
+parse errors, or enabling Jedi triggers project-wide resolution. WordPress
+and batches larger than 128 edited files also use that path. Unchanged files
+still retain their parsed declarations. Use `codegraph build --verbose` for
+phase timings and the number of static edges checked. Use `--full` to parse
+all files again and rebuild the graph from scratch.
 
 ## Agent usage
 
@@ -557,7 +568,8 @@ Two deliberate departures from the obvious design, both load-bearing:
 - `edges.dst_id` is `ON DELETE SET NULL`, not `CASCADE`. With `CASCADE`,
   re-indexing file B would delete edges pointing into B from an unchanged file
   A, and A is never re-parsed — the graph would rot a little on every
-  incremental build. Resolution is recomputed wholesale each run instead.
+  incremental build. The resolver can identify incoming links to replaced
+  nodes by their retained `resolved` flag and cleared target ID.
 - There is an `imports` table alongside the `imports` *edges*. Edges cannot
   carry the module/symbol/alias/relative-level structure the resolver needs to
   follow re-export chains, and that structure has to survive builds in which
@@ -565,6 +577,24 @@ Two deliberate departures from the obvious design, both load-bearing:
 
 The schema version lives in `PRAGMA user_version`. A normal build upgrades
 versions 1–3 to version 4 and refreshes their parsed evidence.
+
+## Measuring incremental builds
+
+Run the offline benchmark from a Codegraph development environment.
+
+```bash
+python benchmarks/index_eval.py /path/to/project --language python
+python benchmarks/index_eval.py /path/to/project --language tsx --file frontend/src/App.tsx
+```
+
+The benchmark uses a temporary database and simulates a source edit in
+memory. By default it selects the first indexed file of the requested
+language longer than 2,000 characters. `--file` accepts a project-relative
+path. Each of the three edits is checked against a clean rebuild, including
+duplicate links, source coordinates, confidence, evidence and diagnostics.
+The JSON output includes median times and the number of links checked.
+Use `--repeats` to change the sample count. Keep the project unchanged
+during the run and use static indexing with Jedi disabled.
 
 ## Measuring agent tasks
 

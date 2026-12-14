@@ -1,8 +1,7 @@
 """Turning raw target names into real graph edges.
 
-Runs as one whole-project pass after every file has been parsed, because a
-change in one file can change how names resolve everywhere else.  Every edge's
-``dst_id``/``resolved``/``confidence`` is recomputed from scratch each run.
+Namespace changes require project-wide resolution. For body-only edits,
+only outgoing edges and links into replaced declarations need new targets.
 
 Resolution order for a name used in file F (highest priority first):
 
@@ -28,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..db import Database
+from ..models import DERIVED_NODE_TYPES
 from .python_semantics import PythonSemantics
 from .snapshot import alias_sources, current
 
@@ -125,9 +125,15 @@ class ResolveStats:
     dropped_builtins: int = 0
 
 
-def resolve(db: Database, root: Path, semantics: PythonSemantics | None = None) -> ResolveStats:
-    """Recompute every edge target.  Returns counts for the build summary."""
-    return _Resolver(db, root).run(semantics)
+def resolve(
+    db: Database,
+    root: Path,
+    semantics: PythonSemantics | None = None,
+    *,
+    edited: list[int] | None = None,
+) -> ResolveStats:
+    """Resolve all static links or only those affected by namespace-preserving edits."""
+    return _Resolver(db, root).run(semantics, edited)
 
 
 class _Resolver:
@@ -148,23 +154,33 @@ class _Resolver:
 
     # ------------------------------------------------------------------- run
 
-    def run(self, semantics: PythonSemantics | None = None) -> ResolveStats:
+    def run(self, semantics: PythonSemantics | None, edited: list[int] | None) -> ResolveStats:
         self._load()
         self._load_tsconfig()
         stats = ResolveStats()
 
         with self.db.transaction() as conn:
-            conn.execute("UPDATE edges SET dst_id = NULL, resolved = 0, confidence = 'exact'")
-            conn.execute(
-                "INSERT INTO edges(src_id,dst_name,dst_full,line,type) "
-                "SELECT src_id,dst_name,dst_full,line,'calls' FROM builtin_calls"
-            )
-            conn.execute("DELETE FROM builtin_calls")
-            stats.dropped_builtins = self._drop_builtin_calls(conn)
-
-            updates: list[tuple[int, str, int]] = []
-            reasons = []
-            externals: list[tuple[int]] = []
+            scope = ""
+            if edited:
+                # The foreign key sets dst_id to NULL when a file's nodes are
+                # replaced. Its incoming links keep resolved=1 until this pass.
+                # This includes callers through aliases, barrels and base classes.
+                placeholders = ",".join("?" for _ in edited)
+                scope = (
+                    f" AND (n.file_id IN ({placeholders}) OR (e.resolved=1 AND e.dst_id IS NULL))"
+                )
+            else:
+                conn.execute("UPDATE edges SET dst_id = NULL, resolved = 0, confidence = 'exact'")
+                conn.execute(
+                    "INSERT INTO edges(src_id,dst_name,dst_full,line,type) "
+                    "SELECT src_id,dst_name,dst_full,line,'calls' FROM builtin_calls"
+                )
+                conn.execute("DELETE FROM builtin_calls")
+            self._drop_builtin_calls(conn)
+            stats.dropped_builtins = conn.execute("SELECT count(*) FROM builtin_calls").fetchone()[
+                0
+            ]
+            updates = []
             rows = conn.execute(
                 "SELECT e.id, e.src_id, e.dst_name, e.dst_full, e.receiver_type, e.binding_target, "
                 "e.type, "
@@ -172,7 +188,8 @@ class _Resolver:
                 "FROM edges e JOIN nodes n ON n.id = e.src_id "
                 "WHERE e.type IN ('calls','inherits','decorates','implements',"
                 "'references','imports','jsx_render','passes_callback','passes_prop',"
-                "'context_provider','context_consumer') ORDER BY n.file_id, e.id"
+                "'context_provider','context_consumer')" + scope + " ORDER BY n.file_id, e.id",
+                edited or (),
             ).fetchall()
 
             for row in rows:
@@ -255,24 +272,23 @@ class _Resolver:
                     reason = "class_member"
                 else:
                     reason = "local_declaration"
-                reasons.append((reason, source_file.id, row["id"]))
+                updates.append(
+                    (target, int(target is not None), confidence, reason, source_file.id, row["id"])
+                )
                 if target is None:
                     stats.unresolved += 1
                     if confidence == "external":
                         stats.external += 1
-                        externals.append((row["id"],))
-                    continue
-                updates.append((target, confidence, row["id"]))
-                stats.resolved += 1
-                if confidence == "heuristic":
-                    stats.heuristic += 1
+                else:
+                    stats.resolved += 1
+                    if confidence == "heuristic":
+                        stats.heuristic += 1
 
             conn.executemany(
-                "UPDATE edges SET dst_id = ?, resolved = 1, confidence = ? WHERE id = ?",
+                "UPDATE edges SET dst_id=?,resolved=?,confidence=?,evidence=?,evidence_file_id=? "
+                "WHERE id=?",
                 updates,
             )
-            conn.executemany("UPDATE edges SET confidence = 'external' WHERE id = ?", externals)
-            conn.executemany("UPDATE edges SET evidence=?,evidence_file_id=? WHERE id=?", reasons)
         return stats
 
     def _drop_builtin_calls(self, conn) -> int:
@@ -328,6 +344,9 @@ class _Resolver:
                 )
 
         for row in conn.execute("SELECT id, file_id, name, type, parent_id FROM nodes"):
+            # Backend resources retained across UI edits are never symbols.
+            if row["type"] in DERIVED_NODE_TYPES:
+                continue
             node = _Node(
                 id=row["id"],
                 file_id=row["file_id"],

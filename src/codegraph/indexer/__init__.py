@@ -1,9 +1,9 @@
 """Build pipeline: walk -> parse -> resolve -> bridge.
 
 ``build`` is incremental by default.  A file whose sha256 matches what is
-already in the database is not re-parsed; deleted files are purged.  Resolution
-always runs over the whole project, because one edited file can change how
-names resolve elsewhere -- and it is cheap compared to parsing.
+already in the database is not re-parsed. Deleted files are purged. Changes
+to the namespace force project-wide resolution. Body edits can reuse links
+between unchanged files.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from ..db import Database
 from ..models import ParseResult
 from .bridge import BridgeStats, run_bridge
 from .deployment import parse_deployment, resolve_deployment
-from .enrichment import clear_derived, enrich
+from .enrichment import clear_derived, enrich, enrich_frontend
 from .python_parser import parse_python
 from .python_semantics import PythonSemantics
 from .resolver import resolve
@@ -36,6 +36,8 @@ __all__ = ["BuildSummary", "build"]
 class BuildSummary:
     forced_full: bool = False
     cached: bool = False
+    selective: bool = False
+    checked_edges: int = 0
     timings: dict[str, float] = field(default_factory=dict)
     parsed: int = 0
     unchanged: int = 0
@@ -174,7 +176,7 @@ def build(
     )
     summary.problems.extend(f"{item.path}: {item.reason}" for item in skipped)
 
-    digest, aliases, parser_key = inputs(config, discovered)
+    digest, aliases, parser_key, settings_key = inputs(config, discovered)
     summary.timings["discovery"] = time.perf_counter() - started
     with (
         Database.open(config.db_path, reset=full) as db,
@@ -206,7 +208,9 @@ def build(
                     semantics,
                     log if verbose else None,
                     reparse=db.get_meta("parser_key") != parser_key,
+                    stable_settings=bool(cached and db.get_meta("settings_key") == settings_key),
                 )
+                db.set_meta("settings_key", settings_key)
                 db.set_meta("parser_key", parser_key)
                 db.set_meta("codegraph_version", __version__)
                 db.set_meta("codegraph_build", source_fingerprint())
@@ -224,6 +228,8 @@ def build(
                                 "removed",
                                 "forced_full",
                                 "cached",
+                                "selective",
+                                "checked_edges",
                                 "duration_seconds",
                                 "problems",
                                 "timings",
@@ -239,15 +245,57 @@ def build(
     return summary
 
 
-def _update(config, db, discovered, summary, semantics, log, *, reparse):
+def _namespace(result: ParseResult) -> str:
+    """All per-file inputs that can affect static name resolution in other files.
+
+    Keep declaration order and duplicates. Locations and body calls belong to
+    this file alone. Inheritance and re-exports can change distant targets.
+    """
+    shape = [
+        result.language,
+        [
+            (
+                n.local_id,
+                n.parent_local,
+                n.type,
+                n.name,
+                n.qualified_name,
+                n.signature,
+                n.is_exported,
+                n.is_async,
+            )
+            for n in result.nodes
+        ],
+        [
+            (i.module, i.symbol, i.alias, i.level, i.is_relative, i.is_reexport)
+            for i in result.imports
+        ],
+        [(e.src_local, e.dst_name, e.dst_full) for e in result.edges if e.type == "inherits"],
+    ]
+    return hashlib.sha256(json.dumps(shape).encode()).hexdigest()
+
+
+def _update(config, db, discovered, summary, semantics, log, *, reparse, stable_settings):
     start = time.perf_counter()
-    clear_derived(db)
     existing = db.all_files()
     errors = json.loads(db.get_meta("parse_errors") or "{}")
     stale = sorted(set(existing) - {f.path for f in discovered})
+    namespaces = json.loads(db.get_meta("namespaces") or "{}")
+    selective = (
+        stable_settings
+        and not reparse
+        and not stale
+        and semantics is None
+        and len(existing) == len(discovered)
+        and set(namespaces) == set(existing)
+        and config.bridge.backend_framework == "fastapi"
+    )
+    edited = []
+    languages = set()
     summary.removed = db.delete_files(stale)
     for path in stale:
         errors.pop(path, None)
+        namespaces.pop(path, None)
         if log:
             log(f"  removed {path}")
     for file in discovered:
@@ -257,6 +305,12 @@ def _update(config, db, discovered, summary, semantics, log, *, reparse):
         else:
             file_id = db.upsert_file(file.path, file.language, file.content_hash, file.size_bytes)
             result = parse_source(file.path, file.content, file.language)
+            namespace = _namespace(result)
+            if result.errors or file.path in errors or namespaces.get(file.path) != namespace:
+                selective = False
+            namespaces[file.path] = namespace
+            edited.append(file_id)
+            languages.add(file.language)
             db.write_parse_result(file_id, result)
             summary.parsed += 1
             errors.pop(file.path, None)
@@ -265,18 +319,33 @@ def _update(config, db, discovered, summary, semantics, log, *, reparse):
             if log:
                 log(f"  parsed {file.path} ({len(result.nodes)} nodes)")
         summary.parse_errors.extend(errors.get(file.path, ()))
+    db.set_meta("namespaces", json.dumps(namespaces))
     db.set_meta("parse_errors", json.dumps(errors))
+    # Avoid an unbounded IN list for bulk edits.
+    summary.selective = selective and 0 < len(edited) <= 128
+    frontend_only = summary.selective and languages <= {"typescript", "tsx"}
+    reuse_requests = summary.selective and languages == {"python"}
+    clear_derived(db, frontend_only=frontend_only)
     summary.timings["parse_and_write"] = time.perf_counter() - start
     start = time.perf_counter()
-    stats = resolve(db, config.root, semantics)
+    stats = resolve(db, config.root, semantics, edited=edited if summary.selective else None)
+    summary.checked_edges = stats.edges
+    if log:
+        scope = "affected" if summary.selective else "all"
+        log(f"  checked {stats.edges} static edges ({scope})")
     summary.dropped_builtin_edges = stats.dropped_builtins
     resolve_deployment(db)
     summary.timings["resolve"] = time.perf_counter() - start
     start = time.perf_counter()
-    summary.bridge = run_bridge(db, config)
+    summary.bridge = run_bridge(
+        db, config, keep_backend=frontend_only, reuse_requests=reuse_requests
+    )
     summary.timings["bridge"] = time.perf_counter() - start
     start = time.perf_counter()
-    enrich(db, config)
+    if frontend_only:
+        enrich_frontend(db, config)
+    else:
+        enrich(db, config)
     summary.timings["enrich"] = time.perf_counter() - start
     counts = db.counts()
     for key, value in counts.items():

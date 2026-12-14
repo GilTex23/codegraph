@@ -21,11 +21,14 @@ def snapshot(config):
             Counter(tuple(r) for r in db.conn.execute(sql))
             for sql in (
                 """SELECT f.path,n.qualified_name,n.type,n.signature,n.line_start,n.line_end,
-            p.qualified_name FROM nodes n JOIN files f ON f.id=n.file_id
+            p.qualified_name,n.docstring,n.is_exported,n.is_async
+            FROM nodes n JOIN files f ON f.id=n.file_id
             LEFT JOIN nodes p ON p.id=n.parent_id""",
                 """SELECT s.qualified_name,s.line_start,e.line,e.type,e.dst_name,e.dst_full,
-            t.qualified_name,t.line_start,e.confidence,e.resolved,e.evidence,f.path,e.condition
+            t.qualified_name,t.line_start,e.confidence,e.resolved,e.evidence,f.path,e.condition,
+            sf.path,tf.path,e.binding_target,e.receiver_type
             FROM edges e JOIN nodes s ON s.id=e.src_id LEFT JOIN nodes t ON t.id=e.dst_id
+            JOIN files sf ON sf.id=s.file_id LEFT JOIN files tf ON tf.id=t.file_id
             LEFT JOIN files f ON f.id=e.evidence_file_id""",
             )
         )
@@ -452,3 +455,135 @@ def test_shared_installation_takes_precedence(tmp_path, monkeypatch):
         json.dumps({"owner": "codegraph-installer-v1", "command": str(command)}), encoding="utf-8"
     )
     assert codegraph_executable() == str(command)
+
+
+def _check_selective(cfg, expected):
+    logs = []
+    result = build(cfg, verbose=True, log=logs.append)
+    assert result.selective is expected
+    assert any("static edges" in line for line in logs)
+    graph = snapshot(cfg)
+    repeat = build(cfg)
+    assert repeat.cached and not repeat.selective and repeat.checked_edges == 0
+    full = build(cfg, full=True)
+    assert not full.selective
+    assert full.dropped_builtin_edges == result.dropped_builtin_edges
+    assert full.bridge == result.bridge and full.parse_errors == result.parse_errors
+    assert snapshot(cfg) == graph
+    return result
+
+
+def test_selective_resolution_retargets_aliases_inherited_methods_and_calls(tmp_path):
+    cfg = load_config(cwd=tmp_path)
+    base = tmp_path / "base.py"
+    source = """class Base:
+    def work(self):
+        return first()
+def first(): return len([])
+def second(): return 42
+"""
+    base.write_text(source, encoding="utf-8")
+    (tmp_path / "exports.py").write_text("from base import Base as Parent\n", encoding="utf-8")
+    (tmp_path / "child.py").write_text(
+        """from exports import Parent
+class Child(Parent): pass
+def job(obj: Child): return obj.work()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "other.py").write_text(
+        """def independent(): pass
+def run():
+    independent()
+    independent()
+    return len([])
+""",
+        encoding="utf-8",
+    )
+    before = build(cfg)
+    base.write_text("\n" + source.replace("return first()", "return second()"), encoding="utf-8")
+    updated = _check_selective(cfg, True)
+    assert 0 < updated.checked_edges < before.checked_edges
+    tools = GraphTools(cfg)
+    try:
+        assert "job" in tools.get_callers("Base.work")
+        assert "second" in tools.get_callees("Base.work")
+    finally:
+        tools.close()
+    base.write_text(source + "def len(x): return 1\n", encoding="utf-8")
+    _check_selective(cfg, False)
+    base.write_text(source, encoding="utf-8")
+    _check_selective(cfg, False)
+
+
+def test_selective_bridge_reuses_only_unchanged_inputs(tmp_path, monkeypatch):
+    from codegraph.indexer import bridge
+
+    cfg = load_config(cwd=tmp_path)
+    cfg.bridge.enabled = True
+    cfg.bridge.frontend_api_dir = "api.ts"
+    backend = tmp_path / "app.py"
+    code = """from fastapi import FastAPI
+import os
+app=FastAPI()
+@app.get('/items')
+def get_items():
+    if os.getenv("ALLOW"):
+        return os.environ["ITEMS"]
+"""
+    backend.write_text(code, encoding="utf-8")
+    api = tmp_path / "api.ts"
+    client = "export function load(){return fetch('/items')}\n"
+    api.write_text(client, encoding="utf-8")
+    test = tmp_path / "test_api.ts"
+    test.write_text(client, encoding="utf-8")
+    assert build(cfg).bridge.api_calls_matched == 1
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unnecessary analysis pass")
+
+    backend.write_text(code.replace("/items", "/jobs"), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, "_frontend_requests", unexpected)
+        result = build(cfg)
+        assert result.selective and result.bridge.api_calls_matched == 0
+    previous = snapshot(cfg)
+    build(cfg, full=True)
+    assert snapshot(cfg) == previous
+    api.write_text(client.replace("/items", "/jobs"), encoding="utf-8")
+    test.write_text(client.replace("/items", "/jobs"), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, "_index_backend", unexpected)
+        patch.setattr(indexer, "enrich", unexpected)
+        result = build(cfg)
+        assert result.selective and result.bridge.api_calls_matched == 1
+    previous = snapshot(cfg)
+    build(cfg, full=True)
+    assert snapshot(cfg) == previous
+    backend.write_text(code, encoding="utf-8")
+    api.write_text(client, encoding="utf-8")
+    _check_selective(cfg, True)
+    cfg.bridge.enabled = False
+    _check_selective(cfg, False)
+
+
+def test_selective_fallback_for_imports_aliases_membership_and_errors(tmp_path):
+    cfg = load_config(cwd=tmp_path)
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.ts").write_text("export function save(){}", encoding="utf-8")
+    view = tmp_path / "view.ts"
+    view.write_text("import {save} from './one'\nexport function view(){save()}", encoding="utf-8")
+    build(cfg)
+    view.write_text("import {save} from './two'\nexport function view(){save()}", encoding="utf-8")
+    _check_selective(cfg, False)
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+    _check_selective(cfg, False)
+    view.rename(tmp_path / "page.ts")
+    _check_selective(cfg, False)
+    new = tmp_path / "new.py"
+    new.write_text("def bad(:", encoding="utf-8")
+    assert _check_selective(cfg, False).parse_errors
+    new.write_text("def bad(): pass", encoding="utf-8")
+    assert not _check_selective(cfg, False).parse_errors
+    new.unlink()
+    _check_selective(cfg, False)

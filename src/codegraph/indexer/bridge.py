@@ -24,7 +24,9 @@ Both sides are normalised to ``/tasks/:param`` before matching, so
 from __future__ import annotations
 
 import ast
+import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -88,9 +90,13 @@ class _Endpoint:
     normalized: str
 
 
-def run_bridge(db: Database, config: Config) -> BridgeStats:
+def run_bridge(
+    db: Database, config: Config, *, keep_backend=False, reuse_requests=False
+) -> BridgeStats:
     """Build endpoint nodes and the edges around them.  Idempotent."""
     stats = BridgeStats()
+    if not reuse_requests:
+        db.set_meta("frontend_requests", "")
     if not config.bridge.enabled:
         return stats
 
@@ -106,7 +112,19 @@ def run_bridge(db: Database, config: Config) -> BridgeStats:
             stats.templates_matched = wordpress.templates_matched
             return stats
 
-        endpoints = _index_backend(db, config, stats)
+        if keep_backend:
+            endpoints = [
+                _Endpoint(row[0], row[1].partition(" ")[0], _normalize_path(row[2]))
+                for row in db.conn.execute(
+                    "SELECT id,qualified_name,name FROM nodes WHERE type='endpoint'"
+                )
+            ]
+            stats.endpoints = len(endpoints)
+            stats.handled = db.conn.execute(
+                "SELECT count(*) FROM edges WHERE type='handles' AND resolved=1"
+            ).fetchone()[0]
+        else:
+            endpoints = _index_backend(db, config, stats)
         if endpoints or config.bridge.frontend_api_dir or config.bridge.frontend_wrappers:
             _index_frontend(db, config, endpoints, stats)
 
@@ -130,10 +148,23 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
     for rel_path in python_files:
         abs_path = config.root / rel_path
         try:
-            tree = python_tree(read_source(abs_path), filename=rel_path)
+            source = read_source(abs_path)
+            # Python normalizes identifier spelling. Check the same normalized
+            # text before skipping the router search or the decorator pass.
+            text = unicodedata.normalize("NFKC", source)
+            routers_possible = any(
+                key in text for key in ("APIRouter", "FastAPI", "include_router")
+            )
+            routes_possible = "@" in text or "add_api_route" in text
+            if not routers_possible and not routes_possible:
+                continue
+            tree = python_tree(source, filename=rel_path)
         except (OSError, SyntaxError, ValueError):
             continue
-        _scan_fastapi_module(tree, rel_path, routers, inclusions, routes, rpc)
+        if routers_possible:
+            _scan_routers(tree, rel_path, routers, inclusions)
+        if routes_possible:
+            _scan_route_block(tree.body, rel_path, routers, routes, {}, {}, rpc)
 
     prefixes = _resolve_prefixes(routers, inclusions, _import_aliases(db))
 
@@ -173,20 +204,17 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
     return endpoints
 
 
-def _scan_fastapi_module(
+def _scan_routers(
     tree: ast.Module,
     rel_path: str,
     routers: dict[tuple[str, str], _Router],
     inclusions: list[_Inclusion],
-    routes: list[_Route],
-    rpc: RPCGraph | None,
 ) -> None:
     for stmt in ast.walk(tree):
         if isinstance(stmt, ast.Assign | ast.AnnAssign):
             _scan_router_assignment(stmt, rel_path, routers)
         elif isinstance(stmt, ast.Call):
             _scan_include_router(stmt, rel_path, inclusions)
-    _scan_route_block(tree.body, rel_path, routers, routes, {}, {}, rpc)
 
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -563,6 +591,40 @@ def _handler_node_id(db: Database, file_id: int, name: str, line: int) -> int | 
 def _index_frontend(
     db: Database, config: Config, endpoints: list[_Endpoint], stats: BridgeStats
 ) -> None:
+    # Cache source observations, never matched endpoints. A Python-only
+    # edit may change the verb, the path, or which handler receives it.
+    cached = db.get_meta("frontend_requests")
+    if cached:
+        requests = json.loads(cached)
+    else:
+        requests = list(_frontend_requests(db, config))
+        db.set_meta("frontend_requests", json.dumps(requests))
+    for file_id, method, raw_path, line, inferred in requests:
+        stats.api_calls += 1
+        src_id = _enclosing_node_id(db, file_id, line)
+        if src_id is None:
+            continue
+        match, confidence = _match_endpoint(endpoints, method, raw_path)
+        if inferred:
+            confidence = "heuristic"
+        db.conn.execute(
+            "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
+            "confidence) VALUES (?, ?, ?, ?, 'calls_api', ?, ?, ?)",
+            (
+                src_id,
+                match,
+                f"{method} {raw_path}" if method else raw_path,
+                raw_path,
+                line,
+                1 if match else 0,
+                confidence,
+            ),
+        )
+        if match:
+            stats.api_calls_matched += 1
+
+
+def _frontend_requests(db: Database, config: Config):
     api_dir = PurePosixPath((config.bridge.frontend_api_dir or "").replace("\\", "/")).as_posix()
     if api_dir == ".":
         api_dir = ""
@@ -613,28 +675,7 @@ def _index_frontend(
             inferred=auto,
             inferred_calls=inferred_calls,
         ):
-            stats.api_calls += 1
-            src_id = _enclosing_node_id(db, row["id"], line)
-            if src_id is None:
-                continue
-            match, confidence = _match_endpoint(endpoints, method, raw_path)
-            if (method, raw_path, line) in inferred_calls:
-                confidence = "heuristic"
-            db.conn.execute(
-                "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
-                "confidence) VALUES (?, ?, ?, ?, 'calls_api', ?, ?, ?)",
-                (
-                    src_id,
-                    match,
-                    f"{method} {raw_path}" if method else raw_path,
-                    raw_path,
-                    line,
-                    1 if match else 0,
-                    confidence,
-                ),
-            )
-            if match:
-                stats.api_calls_matched += 1
+            yield row["id"], method, raw_path, line, (method, raw_path, line) in inferred_calls
 
 
 def _enclosing_node_id(db: Database, file_id: int, line: int) -> int | None:

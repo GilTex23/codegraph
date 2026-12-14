@@ -22,7 +22,7 @@ def status(config):
         config.index.exclude,
         config.index.max_file_size_kb,
     )
-    digest, _, _ = inputs(config, files)
+    digest, _, _, _ = inputs(config, files)
     with Database.open_readonly(config.db_path) as db:
         if db.get_meta("codegraph_build") != source_fingerprint():
             return "stale analyzer. Run codegraph build."

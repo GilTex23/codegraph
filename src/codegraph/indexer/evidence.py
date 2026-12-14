@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from sqlite3 import Row
@@ -47,18 +47,48 @@ def start_line(function: Function) -> int:
     return min((deco.lineno for deco in function.decorator_list), default=function.lineno)
 
 
+def _functions(tree: ast.Module) -> Iterator[Function]:
+    """Functions occur only in statement lists, including handlers and match cases."""
+    pending = deque(tree.body)
+    while pending:
+        stmt = pending.popleft()
+        if isinstance(stmt, Function):
+            yield stmt
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            children = getattr(stmt, field, None)
+            if isinstance(children, list):
+                pending.extend(children)
+
+
+_FACTS = (ast.Call, ast.Subscript, ast.Attribute, ast.Assign, ast.AnnAssign, ast.If)
+_SKIP = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.Name,
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
+
+
 def guarded(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, str | None]]:
-    """Walk one lexical body and attach conditions for syntactic branches."""
+    """Collect only nodes consumed by data, ORM, test and RPC analyses."""
     pending: list[tuple[ast.AST, tuple[str, ...]]] = [(stmt, ()) for stmt in reversed(body)]
     while pending:
         node, conditions = pending.pop()
-        if isinstance(node, Function | ast.ClassDef | ast.Lambda):
+        if isinstance(node, _SKIP):
             continue
-        if len(conditions) > 1:
-            condition = " and ".join(f"({condition})" for condition in conditions)
-        else:
-            condition = conditions[0] if conditions else None
-        yield node, condition
+        if isinstance(node, _FACTS):
+            if len(conditions) > 1:
+                condition = " and ".join(f"({condition})" for condition in conditions)
+            else:
+                condition = conditions[0] if conditions else None
+            yield node, condition
         if isinstance(node, ast.If):
             test = ast.unparse(node.test)
             yes = (*conditions, test)
@@ -90,6 +120,7 @@ class PythonEvidence:
         self.modules: dict[str, list[int]] = defaultdict(list)
         self.files: dict[int, Row] = {}
         self.functions: dict[int, Function] = {}
+        self._facts: dict[int, list[tuple[ast.AST, str | None]]] = {}
         self.symbols: dict[int, Row] = {}
         self.qualified: dict[str, list[int]] = defaultdict(list)
         self.calls: dict[tuple[int, int, str], list[Row]] = defaultdict(list)
@@ -112,8 +143,7 @@ class PythonEvidence:
         by_line = {
             (file_id, start_line(node), node.name): node
             for file_id, tree in self.trees.items()
-            for node in ast.walk(tree)
-            if isinstance(node, Function)
+            for node in _functions(tree)
         }
         for row in db.conn.execute(
             "SELECT id,file_id,type,name,qualified_name,parent_id,line_start "
@@ -130,6 +160,12 @@ class PythonEvidence:
             "WHERE type='calls' AND resolved=1 AND line IS NOT NULL"
         ):
             self.calls[(row["src_id"], row["line"], row["dst_name"])].append(row)
+
+    def facts(self, owner: int) -> list[tuple[ast.AST, str | None]]:
+        """Walk each function once, retaining source order and branch conditions."""
+        if owner not in self._facts:
+            self._facts[owner] = list(guarded(self.functions[owner].body))
+        return self._facts[owner]
 
     def unique(self, name: str) -> int | None:
         ids = self.qualified.get(name, ())

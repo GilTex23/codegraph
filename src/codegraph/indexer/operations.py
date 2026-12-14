@@ -9,7 +9,7 @@ from sqlite3 import Row
 
 from ..config import Config
 from ..db import Database
-from .evidence import Evidence, PythonEvidence, call_name, guarded
+from .evidence import Evidence, PythonEvidence, call_name
 
 OPERATION_EDGES = (
     "queues_operation",
@@ -39,7 +39,7 @@ def _calls(python: PythonEvidence, owner: int) -> list[_Call]:
         return []
     file_id = python.symbols[owner]["file_id"]
     calls = []
-    for expr, condition in guarded(fn.body):
+    for expr, condition in python.facts(owner):
         if isinstance(expr, ast.Call):
             target, confidence = python.resolve(owner, expr)
             if target is not None:
@@ -109,7 +109,7 @@ def _dispatches(python: PythonEvidence, owner: int, variable: str) -> dict[str, 
         return {}
     file_id = python.symbols[owner]["file_id"]
     choices: dict[str, list[_Call]] = defaultdict(list)
-    for branch, _ in guarded(fn.body):
+    for branch, _ in python.facts(owner):
         if not isinstance(branch, ast.If) or not (
             operation := _operation_name(branch.test, variable)
         ):
@@ -232,6 +232,14 @@ def _insert_operation(db: Database, operation: str, evidence: Evidence) -> int:
     return int(cursor.lastrowid)
 
 
+def refresh_polling_clients(db: Database) -> None:
+    """Reattach the UI to preserved operations after rebuilding request links."""
+    for operation_id, operation, endpoint in db.conn.execute(
+        "SELECT src_id,dst_name,dst_id FROM edges WHERE type='operation_poll' AND resolved=1"
+    ).fetchall():
+        _polling_clients(db, operation_id, operation, endpoint)
+
+
 def _polling_clients(db: Database, operation_id: int, operation: str, endpoint: int) -> None:
     for row in db.conn.execute(
         "SELECT e.src_id,e.line,e.confidence,n.file_id FROM edges e "
@@ -278,13 +286,15 @@ def operation_test_refs(db: Database, python: PythonEvidence, config: Config) ->
             and isinstance(node.func, ast.Attribute)
             and call_name(node) == expected_submit
             and any(isinstance(arg, ast.Name) and arg.id == parameter for arg in node.args)
-            for node, _ in guarded(fn.body)
+            for node, _ in python.facts(owner)
         ):
             helpers.add((info["parent_id"], info["name"]))
 
-    for owner, fn in python.functions.items():
+    for owner in {parent for parent, _ in helpers}:
+        if owner not in python.functions:
+            continue
         info = python.symbols[owner]
-        for node, condition in guarded(fn.body):
+        for node, condition in python.facts(owner):
             if not (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)

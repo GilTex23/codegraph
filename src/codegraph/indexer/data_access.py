@@ -12,14 +12,6 @@ from pathlib import PurePosixPath
 from ..db import Database
 from .evidence import Evidence, Function, PythonEvidence, call_name, guarded
 
-DATA_NODE_TYPES = (
-    "orm_column",
-    "orm_table",
-    "sqlite_table",
-    "state_file",
-    "config_file",
-    "config_key",
-)
 _SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|"""
     r"""`[^`]*`|\[[^\]]+\]|[\w]+|[.;(),]"""
@@ -139,7 +131,7 @@ class _Paths:
                 return (_Parameter(node.id),)
             return self.value(self.globals[file].get(node.id), file, {}, set(), depth + 1)
         if isinstance(node, ast.Attribute):
-            module = self.modules[file].get(ast.unparse(node.value))
+            module = self.modules[file].get(_dotted(node.value))
             files = self.python.modules.get(module, ()) if module else ()
             if len(files) == 1:
                 return self.value(
@@ -148,7 +140,7 @@ class _Paths:
         if (
             isinstance(node, ast.Call)
             and node.args
-            and ast.unparse(node.func) in {"Path", "pathlib.Path"}
+            and _dotted(node.func) in {"Path", "pathlib.Path"}
         ):
             return self.value(node.args[0], file, local, params, depth + 1)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
@@ -160,11 +152,11 @@ class _Paths:
     def path_type(self, node: ast.expr, local: dict[str, ast.expr], file: int) -> bool:
         if isinstance(node, ast.Name):
             node = local.get(node.id, self.globals[file].get(node.id, node))
-        return isinstance(node, ast.Call) and ast.unparse(node.func) in {"Path", "pathlib.Path"}
+        return isinstance(node, ast.Call) and _dotted(node.func) in {"Path", "pathlib.Path"}
 
     def target(self, owner: int, call: ast.Call, file: int) -> int | None:
         if isinstance(call.func, ast.Attribute):
-            module = self.modules[file].get(ast.unparse(call.func.value))
+            module = self.modules[file].get(_dotted(call.func.value))
             files = self.python.modules.get(module, ()) if module else ()
             if len(files) == 1:
                 path = self.python.files[files[0]]["path"]
@@ -178,10 +170,23 @@ def _params(fn: Function) -> list[str]:
     return [arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
 
 
+def _dotted(expr: ast.expr) -> str:
+    """Only plain identifiers can match a known import or built-in path."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    parts = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return ""
+    return ".".join((expr.id, *reversed(parts)))
+
+
 def _file_expr(
     call: ast.Call, paths: _Paths, file: int, local: dict[str, ast.expr]
 ) -> tuple[str, ast.expr] | None:
-    name = ast.unparse(call.func)
+    name = _dotted(call.func)
     if name in {"open", "io.open", "os.open"} and call.args:
         if name == "os.open":
             flags = ast.unparse(call.args[1]) if len(call.args) > 1 else ""
@@ -254,8 +259,9 @@ def index_data(db: Database, python: PythonEvidence) -> None:
         file = python.symbols[owner]["file_id"]
         local, params = scopes[owner]
         is_sqlite = "sqlite3" in paths.modules[file].values()
-        for node, condition in guarded(body):
-            if isinstance(node, ast.Subscript) and ast.unparse(node.value) in _ENVIRON:
+        facts = python.facts(owner) if owner in python.functions else guarded(body)
+        for node, condition in facts:
+            if isinstance(node, ast.Subscript) and _dotted(node.value) in _ENVIRON:
                 action = "writes" if isinstance(node.ctx, ast.Store) else "reads"
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                     access[owner].add(
@@ -278,6 +284,8 @@ def index_data(db: Database, python: PythonEvidence) -> None:
     for _ in range(_PLAN_DEPTH):
         derived: dict[int, set[_Access]] = defaultdict(set)
         for owner, target, call, condition in pending:
+            if target not in access:
+                continue
             local, params = scopes[owner]
             file = python.symbols[owner]["file_id"]
             target_node = python.symbols[target]
@@ -347,7 +355,8 @@ def _direct_access(
                 )
             )
     if (
-        ast.unparse(node.func) in {"os.getenv", "getenv", "os.environ.get", "environ.get"}
+        call_name(node) in ("getenv", "get")
+        and _dotted(node.func) in {"os.getenv", "getenv", "os.environ.get", "environ.get"}
         and node.args
     ):
         key = node.args[0]
