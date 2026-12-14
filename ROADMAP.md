@@ -164,6 +164,16 @@ open items include platform-specific installer tests, dynamic state and
 ORM patterns, and the decision about automatic index refresh. Expand
 PHP, WordPress and state-library coverage when concrete projects justify it.
 
+## Project upgrade checkpoint · 2026-12-14
+
+`codegraph upgrade` now previews changes with `--dry-run` and applies
+versioned settings migrations, existing client path repairs, missing Codex
+read-tool approvals, Git ignore rules and the index refresh. Only previously
+generated instruction blocks are refreshed. Local package environments and
+Git tracking decisions remain under user control. The first migration was
+tested twice on temporary copies of both projects' settings with a sample
+source file. The original projects received read-only previews.
+
 ## 1. Keep project dependencies intact
 
 ### Installation and updates
@@ -225,6 +235,7 @@ It left the first build to the user. Refreshing registrations with
 | `codegraph init` | Configure the project, register clients, build the first graph and verify setup. |
 | `codegraph init --no-build` | Configure without indexing. Preserve the existing client and gitignore options. |
 | `codegraph doctor` | Diagnose the installation and current project without modifying either. |
+| `codegraph upgrade` | Apply project settings migrations, refresh existing clients and indexing, and update managed instructions. |
 | `codegraph migrate` | Refresh MCP registrations independently of index configuration and move existing projects to the shared executable. |
 
 - Keep `.codegraph.toml`, the SQLite graph and usage history local to each

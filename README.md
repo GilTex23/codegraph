@@ -48,7 +48,7 @@ provides Python indexing and the CLI. Extras are `mcp`, `typescript`,
 ## Use
 
 Run `codegraph init` in each project root. It detects the layout, writes
-`.codegraph.toml`, registers the MCP clients, updates an existing `.gitignore`,
+`.codegraph.toml`, registers the MCP clients, updates Git ignore rules,
 and builds `.codegraph/graph.db`. Restart the agent to load its new settings.
 Your project commands continue to use your usual Python environment.
 
@@ -97,6 +97,64 @@ and batches larger than 128 edited files also use that path. Unchanged files
 still retain their parsed declarations. Use `codegraph build --verbose` for
 phase timings and the number of static edges checked. Use `--full` to parse
 all files again and rebuild the graph from scratch.
+
+## Upgrade an existing project
+
+After updating the shared installation, run these commands from the project
+root. Use `--config PATH` to select a project directory or a TOML file.
+
+```powershell
+codegraph upgrade --dry-run
+codegraph upgrade
+codegraph doctor
+```
+
+On Windows, if an old project environment shadows the shared command,
+use `& "$env:LOCALAPPDATA\Codegraph\bin\codegraph.cmd" upgrade`.
+Restart the agent after upgrading. The command operates on the project.
+It never installs packages, removes virtual environments or edits the Git index.
+
+- `--dry-run` lists planned settings, client changes and index work without
+  writing files or building a graph.
+- Existing Codex and Claude stdio registrations receive the current paths.
+  Codex gains missing approval entries for read-only tools. Existing
+  approvals, exclusions and allowlists stay in effect. Index writes receive
+  no automatic approval. Use `init` to register a missing client.
+- `[project].config_version` records the applied settings migration.
+  Version 1 adds missing Python analysis options, the usage recording
+  default and the FastAPI base path setting where applicable. Existing
+  values, custom include and exclude lists, wrapper definitions and comments
+  survive. Legacy TypeScript lists gain JavaScript once. Pass
+  `--keep-languages` on the first upgrade to preserve a restricted list.
+  A later manual opt-out survives subsequent upgrades.
+- The graph refreshes by default. `--no-build` defers it. Usage history
+  stays in its own database. Only existing marked Codegraph blocks in
+  `AGENTS.md` and `CLAUDE.md` are refreshed. `--no-instructions` skips them.
+- Use `migrate` for path repairs alone. If a custom TOML layout cannot be
+  updated safely, the upgrade stops before rewriting settings.
+
+### Git and local settings
+
+`init` and `upgrade` add `.codegraph.toml`, `.codegraph/` and the selected
+clients' local paths to `.gitignore` by default. Inside a Git working tree
+they create the file if missing. Use `--no-gitignore` to leave it untouched.
+Use `--share-config` on either command to skip adding the TOML ignore rule.
+This flag applies to that invocation and leaves existing rules in place.
+For a public project, consider committing a reviewed `.codegraph.example.toml`
+with relative paths instead of personal interpreter paths or RPC settings.
+
+An ignore rule cannot hide files already tracked by Git. Codegraph warns
+about these files. If the team wants to stop tracking a local configuration,
+check that the ignore rule exists and review the staged deletion before
+committing it. This keeps the file on the current machine.
+
+```bash
+git ls-files -- .codegraph.toml
+git rm --cached -- .codegraph.toml
+git diff --cached --stat
+```
+
+Previous commits retain the file. Avoid storing secrets in configuration.
 
 ## Trace a database field
 
@@ -198,7 +256,7 @@ In a Git working tree, both `init` and `build` inspect tracked files and
 untracked files Git does not ignore. The `include`, `languages`, and `exclude`
 filters still apply. Without Git, those filters apply to the filesystem walk.
 
-For existing projects with an explicit language list, add `"javascript"` to
+To enable JavaScript manually, add `"javascript"` to
 `[index].languages` to include `.js`, `.jsx`, `.mjs` and `.cjs`. The installer
 includes the shared Tree-sitter grammar in the `typescript` extra. JavaScript
 uses the TSX parser and ES module resolution. Dynamic CommonJS exports can
@@ -400,7 +458,7 @@ is shared.
 
 None of the generated client files can be shared: each names an executable on
 one machine, and `.claude/settings.local.json` records one person's decision.
-`init` adds them to `.gitignore` along with `.codegraph/`. A teammate runs
+`init` ignores these files, `.codegraph.toml` and `.codegraph/` by default. A teammate runs
 `codegraph init` themselves — it takes two seconds and gets their paths
 right.
 

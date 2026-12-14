@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_FILENAME = ".codegraph.toml"
+CONFIG_VERSION = 1
 
 DEFAULT_EXCLUDE: tuple[str, ...] = (
     "**/node_modules/**",
@@ -153,17 +154,20 @@ def load_config(explicit_path: Path | None = None, cwd: Path | None = None) -> C
     except OSError as exc:
         raise ConfigError(f"{path}: cannot be read: {exc}") from None
 
-    return _build(raw, path)
+    return config_from_data(raw, path)
 
 
-def _build(raw: dict, path: Path) -> Config:
+def config_from_data(raw: dict, path: Path) -> Config:
     where = path.name
     _reject_unknown(raw, {"project", "index", "server", "bridge"}, where, "top level")
 
     base = path.parent
 
     project_raw = _section(raw, "project", where)
-    _reject_unknown(project_raw, {"root", "db_path"}, where, "[project]")
+    _reject_unknown(project_raw, {"root", "db_path", "config_version"}, where, "[project]")
+    version = _int(project_raw, "config_version", 0, where, "[project]")
+    if not 0 <= version <= CONFIG_VERSION:
+        raise ConfigError(f"{where}: unsupported config_version {version}. Update Codegraph first.")
     root_str = _str(project_raw, "root", ".", where, "[project]")
     root = Path(root_str) if Path(root_str).is_absolute() else (base / root_str)
     root = root.resolve()

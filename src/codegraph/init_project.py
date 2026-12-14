@@ -14,13 +14,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import CONFIG_FILENAME, DEFAULT_EXCLUDE, KNOWN_LANGUAGES
+from .config import CONFIG_FILENAME, CONFIG_VERSION, DEFAULT_EXCLUDE, KNOWN_LANGUAGES
 from .indexer.walker import DEPLOYMENT_LANGUAGES, file_language, rel_posix, source_paths
 
 MAX_SCANNED_FILES = 20000
@@ -243,12 +244,15 @@ def render_config(detected: Detected) -> str:
     # Only the fastapi pack reads frontend_api_dir; emitting it for wordpress
     # would be a dead setting inviting someone to wonder what it does.
     api_dir_line = ""
-    if framework == "fastapi" and detected.frontend_api_dir:
-        api_dir_line = f'\nfrontend_api_dir = "{detected.frontend_api_dir}"'
+    if framework == "fastapi":
+        api_dir_line = '\nfrontend_base_path = ""'
+        if detected.frontend_api_dir:
+            api_dir_line += f'\nfrontend_api_dir = "{detected.frontend_api_dir}"'
 
     return f"""\
-# Written by `codegraph init`. Edit freely -- nothing regenerates this.
+# Written by `codegraph init`. Edit freely.
 [project]
+config_version = {CONFIG_VERSION}
 root = "."
 db_path = ".codegraph/graph.db"
 
@@ -261,6 +265,8 @@ exclude = [
 {exclude}
 ]
 max_file_size_kb = 512
+python_semantics = false
+python_interpreter = ""
 
 [server]
 max_results = 50
@@ -280,6 +286,7 @@ def init_project(
     *,
     force: bool = False,
     update_gitignore: bool = True,
+    share_config: bool = False,
     clients: Sequence[str] | None = None,
 ) -> InitResult:
     """Write the config, ignore the index, and register the MCP server.
@@ -308,7 +315,7 @@ def init_project(
         _apply_codex(root, config_path, force, result)
 
     if update_gitignore:
-        _apply_gitignore(root, _gitignore_entries(wanted), result)
+        _apply_gitignore(root, gitignore_entries(wanted, share_config=share_config), result)
 
     if detected.framework is None:
         result.notes.append("no supported framework found; [bridge] left disabled")
@@ -317,15 +324,17 @@ def init_project(
     return result
 
 
-def _gitignore_entries(clients: Sequence[str]) -> list[str]:
+def gitignore_entries(clients: Sequence[str], *, share_config=False) -> list[str]:
     """What this run produced that must not reach version control.
 
-    None of it can be shared. Both client configs pin absolute paths to one
+    Project settings can contain local paths. Both client configs pin absolute paths to one
     machine's interpreter and checkout -- they name the executable that ran
     ``init`` -- and ``.claude/settings.local.json`` additionally records one
     user's approval of a server the rest of the team may not want.
     """
     entries = [".codegraph/"]
+    if not share_config:
+        entries.append(CONFIG_FILENAME)
     if "codex" in clients:
         entries.append(f"{CODEX_DIR}/")
     if "claude" in clients:
@@ -337,38 +346,59 @@ def _gitignore_entries(clients: Sequence[str]) -> list[str]:
 # --------------------------------------------------------------------- ignore
 
 
-def _apply_gitignore(root: Path, entries: Iterable[str], result: InitResult) -> None:
-    """Add the generated paths to an existing .gitignore, never create one."""
+def plan_gitignore(root: Path, entries: Sequence[str], notes: list[str]):
+    """Return missing patterns and the text to append without touching Git's index."""
     gitignore = root / ".gitignore"
-    if not gitignore.exists():
-        listed = ", ".join(entries)
-        result.notes.append(f"no .gitignore here; keep {listed} out of version control yourself")
-        return
-
-    result.gitignore_path = gitignore
+    if gitignore.is_symlink():
+        raise OSError("Cannot update a linked .gitignore")
     try:
-        existing = gitignore.read_text(encoding="utf-8", errors="replace")
-    except OSError as error:
-        result.notes.append(f".gitignore could not be read: {error}")
-        return
-
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--", *entries],
+            cwd=root,
+            capture_output=True,
+            timeout=10,
+        )
+        tracked = (
+            result.stdout.decode("utf-8", errors="replace").split("\0")
+            if not result.returncode
+            else None
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        tracked = None
+    if tracked is not None:
+        for entry in entries:
+            if any(
+                path == entry or (entry.endswith("/") and path.startswith(entry))
+                for path in tracked
+            ):
+                notes.append(f"{entry} already tracked by Git. Ignore rules do not untrack files.")
+    if not gitignore.exists() and tracked is None:
+        notes.append(
+            f"no .gitignore here; keep {', '.join(entries)} out of version control yourself"
+        )
+        return [], ""
+    existing = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
     lines = existing.splitlines()
     missing = [entry for entry in entries if not _is_ignored_already(entry, lines)]
     if not missing:
-        return
+        return [], ""
+    separator = "" if not existing else "\n" if existing.endswith("\n") else "\n\n"
+    heading = "" if GITIGNORE_HEADER in lines else f"{GITIGNORE_HEADER}\n"
+    return missing, separator + heading + "\n".join(missing) + "\n"
 
-    separator = "" if existing.endswith("\n") or not existing else "\n"
-    body = "\n".join(missing)
-    # A later run adding one more entry should extend the section, not start a
-    # second one with the same heading.
-    heading = "" if GITIGNORE_HEADER in existing else f"{GITIGNORE_HEADER}\n"
+
+def _apply_gitignore(root: Path, entries: Sequence[str], result: InitResult) -> None:
+    gitignore = root / ".gitignore"
     try:
-        with open(gitignore, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(f"{separator}\n{heading}{body}\n")
-    except OSError as error:
-        result.notes.append(f".gitignore could not be written: {error}")
-        return
-    result.gitignore_added = missing
+        missing, extra = plan_gitignore(root, entries, result.notes)
+        if extra:
+            with open(gitignore, "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(extra)
+            result.gitignore_added = missing
+        if gitignore.exists():
+            result.gitignore_path = gitignore
+    except (OSError, UnicodeError) as error:
+        result.notes.append(f".gitignore could not be updated: {error}")
 
 
 def _is_ignored_already(entry: str, lines: Iterable[str]) -> bool:
@@ -376,19 +406,21 @@ def _is_ignored_already(entry: str, lines: Iterable[str]) -> bool:
 
     A directory line covers everything beneath it: a project that ignores
     ``.claude/`` needs no second line for ``.claude/settings.local.json``.
-    Negations are skipped -- a ``!`` line is the opposite of coverage.
+    The last matching literal rule wins.
     """
     target = entry.strip().strip("/")
+    covered = False
     for line in lines:
         pattern = line.strip()
-        if not pattern or pattern.startswith(("#", "!")):
+        if not pattern or pattern.startswith("#"):
             continue
-        pattern = pattern.strip("/")
+        negative = pattern.startswith("!")
+        pattern = pattern.removeprefix("!").strip("/")
         if not pattern:
             continue
         if target == pattern or target.startswith(f"{pattern}/"):
-            return True
-    return False
+            covered = not negative
+    return covered
 
 
 # --------------------------------------------------------------------- clients

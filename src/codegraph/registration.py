@@ -49,7 +49,21 @@ def _patch_codex(text, expected):
     return updated
 
 
-def registrations(config: Config, migrate=False):
+def _add_tools(text, missing):
+    expected = tomllib.loads(text)
+    tools = expected["mcp_servers"]["codegraph"].setdefault("tools", {})
+    for tool in missing:
+        tools[tool] = {"approval_mode": "approve"}
+        text += f'\n[{CODEX_TABLE}.tools.{tool}]\napproval_mode = "approve"\n'
+    try:
+        if tomllib.loads(text) == expected:
+            return text
+    except tomllib.TOMLDecodeError:
+        pass
+    raise ConfigError("Cannot safely extend Codex tools. Check inline or custom tables.")
+
+
+def plan_registrations(config: Config, *, migrate=False, upgrade=False, dry_run=False):
     if not config.source:
         raise ConfigError("No project configuration. Run codegraph init first.")
     root = config.source.resolve().parent
@@ -67,6 +81,7 @@ def registrations(config: Config, migrate=False):
         if Path(current) != launcher:
             print(f"Warning: {current} precedes this installation. Use {command} explicitly.")
     shared = shared_executable()
+    local_command = False
     for folder in (".venv", "venv"):
         local = (
             root
@@ -78,12 +93,10 @@ def registrations(config: Config, migrate=False):
             if shared:
                 print(f"Run {shared} explicitly.")
             elif migrate and Path(command) == local:
-                raise ConfigError(
-                    "Install the shared command before migrating a project-local installation."
-                )
+                local_command = True
     expected = {"command": command, "args": ["serve", "--config", str(config.source.resolve())]}
     changed = []
-    seen = 0
+    clients = []
     for name, file, key in (
         ("Codex", root / ".codex/config.toml", "mcp_servers"),
         ("Claude", root / ".mcp.json", "mcpServers"),
@@ -100,7 +113,12 @@ def registrations(config: Config, migrate=False):
             continue
         if not isinstance(entry, dict) or "url" in entry or entry.get("type", "stdio") != "stdio":
             raise ConfigError(f"Unsupported Codegraph registration in {file}")
-        seen += 1
+        if local_command:
+            message = "Install the shared command before migrating a project-local installation."
+            if not dry_run:
+                raise ConfigError(message)
+            print(f"Warning: {message}")
+        clients.append(name.lower())
         desired = expected.copy()
         args = entry.get("args")
         if isinstance(args, list) and args[:1] == ["serve"]:
@@ -121,26 +139,51 @@ def registrations(config: Config, migrate=False):
             desired["args"] = updated
         if name == "Codex" or "cwd" in entry:
             desired["cwd"] = str(root)
+        missing = []
         if name == "Codex":
-            missing = set(SERVER_TOOLS) - set(entry.get("tools") or {})
+            tools = entry.get("tools", {})
+            allowed = entry.get("enabled_tools", SERVER_TOOLS)
+            disabled = entry.get("disabled_tools", [])
+            if (
+                not isinstance(tools, dict)
+                or not isinstance(allowed, (list, tuple))
+                or not isinstance(disabled, list)
+            ):
+                raise ConfigError(f"Unsupported Codex tool settings in {file}")
+            missing = [
+                t for t in SERVER_TOOLS if t not in tools and t in allowed and t not in disabled
+            ]
             if missing:
-                print(f"{name}: no explicit tool settings for {', '.join(sorted(missing))}")
+                action = (
+                    "add read-only tool settings" if upgrade else "no explicit tool settings for"
+                )
+                print(f"{name}: {action} {', '.join(missing)}")
         diff = [k for k, v in desired.items() if entry.get(k) != v]
         if not diff:
             print(f"{name}: paths OK")
-            continue
-        print(f"{name}: mismatched {', '.join(diff)} in {file}")
+            if not (upgrade and missing):
+                continue
+        else:
+            print(f"{name}: mismatched {', '.join(diff)} in {file}")
         if migrate:
             if name == "Codex":
-                new = _patch_codex(text, desired)
+                new = _patch_codex(text, desired) if diff else text
+                if upgrade and missing:
+                    new = _add_tools(new, missing)
             else:
                 entry.update(desired)
                 new = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
             changed.append((file, new))
         else:
             changed.append((file, None))
-    if not seen:
+    if not clients:
         print("No client registrations found. Use codegraph init to add clients.")
+    return clients, changed
+
+
+def registrations(config: Config, migrate=False):
+    _, changed = plan_registrations(config, migrate=migrate)
+    root = config.source.resolve().parent
     if migrate:
         for path, _ in changed:
             if path.is_symlink() or not path.resolve().is_relative_to(root):

@@ -37,6 +37,27 @@ def build_parser() -> argparse.ArgumentParser:
             name, help="check setup" if name == "doctor" else "repair existing MCP paths"
         )
         action.add_argument("--config", type=Path)
+    upgrade = subparsers.add_parser(
+        "upgrade", help="refresh an existing project's settings, MCP tools and index"
+    )
+    upgrade.add_argument("--config", type=Path, help="project directory or config file")
+    upgrade.add_argument(
+        "--dry-run", action="store_true", help="preview without writing or indexing"
+    )
+    upgrade.add_argument("--no-build", action="store_true", help="skip index refresh")
+    upgrade.add_argument("--no-gitignore", action="store_true", help="leave .gitignore unchanged")
+    upgrade.add_argument(
+        "--no-instructions",
+        action="store_true",
+        help="leave existing generated agent blocks unchanged",
+    )
+    upgrade.add_argument(
+        "--keep-languages", action="store_true", help="preserve the current language list"
+    )
+    for action in (init, upgrade):
+        action.add_argument(
+            "--share-config", action="store_true", help="skip adding .codegraph.toml to .gitignore"
+        )
     init.add_argument("--force", action="store_true", help="replace an existing config")
     init.add_argument("--no-gitignore", action="store_true", help="do not touch .gitignore")
     init.add_argument(
@@ -126,6 +147,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
+        if args.command == "upgrade":
+            from .upgrade import upgrade_project
+
+            upgrade_project(
+                config,
+                dry_run=args.dry_run,
+                build_index=not args.no_build,
+                update_gitignore=not args.no_gitignore,
+                share_config=args.share_config,
+                refresh_instructions=not args.no_instructions,
+                keep_languages=args.keep_languages,
+            )
+            return 0
         if args.command in {"doctor", "migrate"}:
             from .diagnostics import diagnose
             from .registration import registrations
@@ -224,6 +258,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         root,
         force=args.force,
         update_gitignore=not args.no_gitignore,
+        share_config=args.share_config,
         clients=clients,
     )
     print(render_report(result, no_build=args.no_build))
