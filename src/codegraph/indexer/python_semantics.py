@@ -11,7 +11,7 @@ from .walker import hash_text, read_source
 
 
 class PythonSemantics:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, interpreter: str = ""):
         try:
             import jedi
         except ImportError as exc:
@@ -21,7 +21,26 @@ class PythonSemantics:
 
         self.jedi = jedi
         self.root = root
-        self.project = jedi.Project(root, load_unsafe_extensions=False)
+        executable = (
+            root / interpreter
+            if interpreter
+            else next(
+                (
+                    root / env / exe
+                    for env in (".venv", "venv")
+                    for exe in ("Scripts/python.exe", "bin/python")
+                    if (root / env / exe).is_file()
+                ),
+                None,
+            )
+        )
+        if executable and not executable.is_file():
+            raise ConfigError(f"Missing [index].python_interpreter: {executable}")
+        self.project = jedi.Project(
+            root,
+            environment_path=str(executable) if executable else None,
+            load_unsafe_extensions=False,
+        )
         self.path: Path | None = None
         self.script = None
         self.columns: dict[tuple[int, str], list[int]] = defaultdict(list)

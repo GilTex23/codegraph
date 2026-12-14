@@ -52,6 +52,7 @@ class IndexConfig:
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE))
     max_file_size_kb: int = 512
     python_semantics: bool = False
+    python_interpreter: str = ""
 
 
 @dataclass(slots=True)
@@ -175,7 +176,14 @@ def _build(raw: dict, path: Path) -> Config:
     index_raw = _section(raw, "index", where)
     _reject_unknown(
         index_raw,
-        {"include", "languages", "exclude", "max_file_size_kb", "python_semantics"},
+        {
+            "include",
+            "languages",
+            "exclude",
+            "max_file_size_kb",
+            "python_semantics",
+            "python_interpreter",
+        },
         where,
         "[index]",
     )
@@ -280,6 +288,7 @@ def _build(raw: dict, path: Path) -> Config:
             languages=languages,
             exclude=exclude,
             max_file_size_kb=max_kb,
+            python_interpreter=_str(index_raw, "python_interpreter", "", where, "[index]"),
             python_semantics=_bool(index_raw, "python_semantics", False, where, "[index]"),
         ),
         server=ServerConfig(

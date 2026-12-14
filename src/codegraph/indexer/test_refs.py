@@ -66,7 +66,7 @@ def index_test_references(db: Database, config: Config, python: PythonEvidence) 
             continue
         if hash_text(source) != file["content_hash"]:
             continue
-        for method, path, line in find_api_calls(source, file["language"]):
+        for method, path, line in find_api_calls(source, file["language"], file_path=file["path"]):
             if method is None:
                 continue
             owner = db.conn.execute(

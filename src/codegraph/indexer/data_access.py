@@ -12,7 +12,14 @@ from pathlib import PurePosixPath
 from ..db import Database
 from .evidence import Evidence, Function, PythonEvidence, call_name, guarded
 
-DATA_NODE_TYPES = ("sqlite_table", "state_file", "config_file", "config_key")
+DATA_NODE_TYPES = (
+    "orm_column",
+    "orm_table",
+    "sqlite_table",
+    "state_file",
+    "config_file",
+    "config_key",
+)
 _SQL_TOKEN = re.compile(
     r"""--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|"""
     r"""`[^`]*`|\[[^\]]+\]|[\w]+|[.;(),]"""

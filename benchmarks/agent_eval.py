@@ -158,7 +158,19 @@ def trial(directory, case, mode, model, competitor):
     normalized = answer.replace("\\", "/").casefold()
     missing = [s for s in case["required"] if s.casefold() not in normalized]
     calls = [i for i in items if i["type"] in ("command_execution", "mcp_tool_call")]
+    first_graph = next(
+        (
+            i
+            for i, c in enumerate(calls)
+            if c["type"] == "mcp_tool_call" and c.get("server") == "graph"
+        ),
+        len(calls),
+    )
     return {
+        "commands_after_graph": sum(
+            c["type"] == "command_execution" for c in calls[first_graph + 1 :]
+        ),
+        "evidence_recall": 1 - len(missing) / max(len(case["required"]), 1),
         "answer": answer,
         "missing": missing,
         "passed": not missing,
@@ -195,9 +207,14 @@ def main():
     previous_settings = (
         json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
     )
-    if previous_settings and previous_settings != settings and (
-        (output / "results.jsonl").exists() or any(
-            previous_settings.get(k) != settings[k] for k in ("manifest", "model", "competitor")
+    if (
+        previous_settings
+        and previous_settings != settings
+        and (
+            (output / "results.jsonl").exists()
+            or any(
+                previous_settings.get(k) != settings[k] for k in ("manifest", "model", "competitor")
+            )
         )
     ):
         parser.error("use a new output directory for different inputs or tool versions")

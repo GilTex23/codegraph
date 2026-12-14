@@ -139,6 +139,11 @@ def read_source(path: Path) -> str:
     on Windows and Linux; undecodable bytes are replaced rather than raising,
     so one broken file cannot abort a build.
     """
+    from .snapshot import current
+
+    snapshot = current.get()
+    if snapshot and path in snapshot.sources:
+        return snapshot.sources[path]
     with open(path, encoding="utf-8-sig", errors="replace", newline="") as handle:
         return normalize_text(handle.read())
 

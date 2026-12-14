@@ -31,6 +31,8 @@ NODE_TYPES = (
     "directive",
     "command",
     "operation",
+    "orm_table",
+    "orm_column",
     "sqlite_table",
     "state_file",
     "config_file",
@@ -48,6 +50,11 @@ EDGE_TYPES = (
     "handles",
     "calls_api",
     "renders",
+    "passes_callback",
+    "passes_prop",
+    "jsx_render",
+    "context_provider",
+    "context_consumer",
 )
 
 MAX_DOCSTRING_CHARS = 500

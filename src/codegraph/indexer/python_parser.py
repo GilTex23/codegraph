@@ -13,6 +13,7 @@ import symtable
 from contextlib import suppress
 
 from ..models import NodeBuilder, ParseResult, clip_docstring
+from .snapshot import python_tree
 
 MAX_VALUE_PREVIEW = 80
 
@@ -26,7 +27,7 @@ def parse_python(rel_path: str, source: str) -> ParseResult:
     line_count = source.count("\n") + 1
 
     try:
-        tree = ast.parse(source, filename=rel_path)
+        tree = python_tree(source, filename=rel_path)
     except (SyntaxError, ValueError) as exc:
         lineno = getattr(exc, "lineno", None) or 1
         builder.result.errors.append(f"{rel_path}:{lineno}: {exc}")
@@ -61,6 +62,89 @@ def parse_python(rel_path: str, source: str) -> ParseResult:
     return builder.result
 
 
+def _hint(expr):
+    if isinstance(expr, ast.Name | ast.Attribute):
+        return _dotted(expr)
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value if all(part.isidentifier() for part in expr.value.split(".")) else None
+    if (
+        isinstance(expr, ast.BinOp)
+        and isinstance(expr.op, ast.BitOr)
+        and isinstance(expr.right, ast.Constant)
+        and expr.right.value is None
+    ):
+        return _hint(expr.left)
+    if isinstance(expr, ast.Subscript) and _hint(expr.value) in {"Optional", "typing.Optional"}:
+        return _hint(expr.slice)
+    return None
+
+
+def _bindings(body, initial=None, returns=None):
+    """Conservative assignments in a single lexical scope."""
+    types = dict(initial or {})
+    returns = returns or {}
+    blocked = set()
+
+    def infer(value):
+        if isinstance(value, ast.Call):
+            name = _hint(value.func)
+            if name in returns:
+                return returns[name]
+            if name == "sqlite3.connect":
+                return "sqlite3.Connection"
+            return name if name and name.split(".")[-1][:1].isupper() else None
+        if isinstance(value, ast.Name):
+            return types.get(value.id)
+        if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+            choices = {infer(item) for item in value.values}
+            return choices.pop() if len(choices) == 1 else None
+        return None
+
+    for stmt in body:
+        if isinstance(stmt, ast.With | ast.AsyncWith):
+            for item in stmt.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    key = item.optional_vars.id
+                    value = infer(item.context_expr)
+                    if value and key not in types and key not in blocked:
+                        types[key] = value
+                    else:
+                        types.pop(key, None)
+                        blocked.add(key)
+        if isinstance(stmt, ast.Assign | ast.AnnAssign):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            value = _hint(getattr(stmt, "annotation", None)) or infer(stmt.value)
+            for target in targets:
+                key = _hint(target)
+                if key:
+                    if key in types or key in blocked or not value:
+                        types.pop(key, None)
+                        blocked.add(key)
+                    else:
+                        types[key] = value
+        # A conditional rebind or deletion makes a scope-wide inference unsafe.
+        if not isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and node in targets:
+                        continue
+                    if isinstance(stmt, (ast.With, ast.AsyncWith)) and any(
+                        node is item.optional_vars for item in stmt.items
+                    ):
+                        continue
+                    types.pop(node.id, None)
+                    blocked.add(node.id)
+    return types
+
+
+def _params(stmt):
+    return {
+        arg.arg: name
+        for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)
+        if (name := _hint(arg.annotation))
+    }
+
+
 class _Extractor:
     """Recursive descent over the AST, tracking the enclosing declaration."""
 
@@ -82,6 +166,13 @@ class _Extractor:
         self.exported: set[str] | None = None
 
     def run(self, tree: ast.Module) -> None:
+        self.returns = {
+            fn.name: result
+            for fn in tree.body
+            if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef)
+            and (result := _hint(fn.returns))
+        }
+        self.parameter_types[self.module_local] = _bindings(tree.body, returns=self.returns)
         self.exported = _read_dunder_all(tree)
         self._body(tree.body, parent=None, owner=self.module_local, scope="", top_level=True)
 
@@ -193,22 +284,27 @@ class _Extractor:
         for default in [*stmt.args.defaults, *[d for d in stmt.args.kw_defaults if d is not None]]:
             self._calls_in(default, node.local_id)
         self._bind_parameters(stmt, parent, node.local_id)
-        annotated = {}
+        inherited = self.parameter_types.get(
+            parent if parent is not None else self.module_local, {}
+        )
+        bindings = dict(inherited)
         for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs):
-            hint = arg.annotation
-            if isinstance(hint, ast.Name):
-                annotated[arg.arg] = hint.id
-            elif (
-                isinstance(hint, ast.Constant)
-                and isinstance(hint.value, str)
-                and hint.value.isidentifier()
+            bindings.pop(arg.arg, None)
+        for item in ast.walk(stmt):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+                bindings.pop(item.id, None)
+        params = _params(stmt)
+        positional = stmt.args.posonlyargs + stmt.args.args
+        for arg, default in zip(reversed(positional), reversed(stmt.args.defaults)):
+            if (
+                isinstance(default, ast.Call)
+                and _hint(default.func) in {"Depends", "fastapi.Depends"}
+                and default.args
+                and (provider := _hint(default.args[0])) in self.returns
             ):
-                annotated[arg.arg] = hint.value
-        if annotated:
-            for item in ast.walk(stmt):
-                if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
-                    annotated.pop(item.id, None)
-            self.parameter_types[node.local_id] = annotated
+                params.setdefault(arg.arg, self.returns[provider])
+        bindings.update(_bindings(stmt.body, params, self.returns))
+        self.parameter_types[node.local_id] = bindings
         self._body(
             stmt.body,
             parent=node.local_id,
@@ -229,6 +325,17 @@ class _Extractor:
             docstring=clip_docstring(ast.get_docstring(stmt)),
             is_exported=self._is_exported(stmt.name, top_level=parent is None),
         )
+        fields = dict(self.parameter_types[self.module_local])
+        for method in stmt.body:
+            if isinstance(method, ast.FunctionDef) and method.name == "__init__":
+                fields.update(
+                    {
+                        k: v
+                        for k, v in _bindings(method.body, _params(method), self.returns).items()
+                        if k.startswith("self.")
+                    }
+                )
+        self.parameter_types[node.local_id] = fields
         for base in stmt.bases:
             short, full = _target_name(base)
             if short:
@@ -397,8 +504,8 @@ class _Extractor:
             short, full = _target_name(call.func)
             if short:
                 receiver_type = None
-                if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-                    receiver_type = self.parameter_types.get(owner, {}).get(call.func.value.id)
+                if isinstance(call.func, ast.Attribute):
+                    receiver_type = self.parameter_types.get(owner, {}).get(_hint(call.func.value))
                 self.b.add_edge(
                     src_local=owner,
                     type="calls",

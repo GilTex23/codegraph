@@ -13,62 +13,78 @@ TypeScript and PHP, `sqlite3` for storage.
 
 ## Install
 
-codegraph is a tool, not a project dependency — install it once, into the
-Python on your PATH, and use it from every project:
+Run the installer once per user from this checkout with Python 3.11 or newer.
+It installs all supported extras in a dedicated environment. Your project's
+Python, pip and dependency versions stay in place. Only the directory with
+the `codegraph` launcher is added to your user PATH.
 
-```bash
-python -m pip install -e /path/to/codegraph
+```powershell
+.\install.ps1
 ```
 
-Installing it into a project's virtualenv also works: `init` records the full
-path to the executable that ran it, so an agent finds it either way. The cost
-is a copy per project, and a `codegraph init --force` to refresh the paths
-whenever you move or rebuild that venv. Requires Python 3.11+.
+On Windows the installation lives under `%LOCALAPPDATA%\Codegraph`.
+Use `.\install.ps1 -Python C:\path\to\python.exe` to choose Python.
+The script also updates the current PowerShell session. Restart other
+terminals and IDEs to pick up PATH changes. Use `-NoPath` to skip them.
+
+```sh
+sh install.sh
+```
+
+On Linux and macOS the installer uses `python3` (override with `PYTHON`),
+`~/.local/share/codegraph` and a PATH entry in the shell startup file.
+Open a fresh terminal. Use `--no-path` to skip the startup file change.
+
+Rerun the same installer to update. The standard installation works after
+removing the checkout. For development, use `.\install.ps1 -Editable` or
+`sh install.sh --editable` and keep the checkout. Restart MCP after edits.
+Run `.\uninstall.ps1` or `sh uninstall.sh` to remove the managed installation.
+Project settings, graphs and usage history stay in each project.
+
+For a minimal installation in a separate tool environment, `pip install .`
+provides Python indexing and the CLI. Extras are `mcp`, `typescript`,
+`php`, `deployment`, `semantic` and `all`.
 
 ## Use
 
-From the root of the project you want to index:
+Run `codegraph init` in each project root. It detects the layout, writes
+`.codegraph.toml`, registers the MCP clients, updates an existing `.gitignore`,
+and builds `.codegraph/graph.db`. Restart the agent to load its new settings.
+Your project commands continue to use your usual Python environment.
 
 ```bash
-codegraph init
+codegraph init --claude      # Claude only
+codegraph init --codex       # Codex only
+codegraph init --no-clients  # skip client setup
+codegraph init --no-build    # defer the first build
 ```
 
-That detects the layout, writes `.codegraph.toml`, registers the MCP server
-with your agents, approves it where an agent asks before loading one, and adds
-what it generated to an existing `.gitignore`. It never overwrites anything
-(`--force` to replace the config, and to refresh an entry whose paths went
-stale) and prints what it guessed, so a wrong guess is easy to correct by
-hand.
-
-Pick which agents to register with — no flag means all of them:
+The default selects both clients. `--no-gitignore` leaves Git settings alone.
+Reserve `init --force` for replacing generated settings, including the project
+configuration. To repair existing client paths after a move or an upgrade,
+use the shared executable. If a project virtualenv shadows it, the Windows
+launcher is `& "$env:LOCALAPPDATA\Codegraph\bin\codegraph.cmd" doctor`.
+On Linux and macOS use `~/.local/share/codegraph/bin/codegraph doctor`.
 
 ```bash
-codegraph init --claude          # .mcp.json + .claude/settings.local.json
-codegraph init --codex           # .codex/config.toml only
-codegraph init --claude --codex  # same as no flag
-codegraph init --no-clients      # just the config
-```
-
-`--no-gitignore` leaves `.gitignore` alone.
-
-Then build the graph:
-
-```bash
-codegraph build
-```
-
-That writes `.codegraph/graph.db`. Re-running it is incremental — unchanged
-files are skipped by content hash. Use `--full` to rebuild from scratch.
-
-```bash
-codegraph init           # detect the layout and write the config
-codegraph stats          # what ended up in the graph
-codegraph usage          # how agents used this project's MCP tools
-codegraph query Task     # search without an agent, for debugging
+codegraph doctor          # check configuration, client paths and index health
+codegraph migrate         # update paths in existing project registrations
+codegraph build           # refresh the graph after edits
+codegraph stats --quality # inspect calls, JSX, imports and HTTP coverage
+codegraph usage           # inspect MCP requests and context selections
+codegraph query Task
 codegraph context "Who calls TaskService.list_tasks?" --max-tokens 300
-codegraph instructions   # the block telling an agent this repo has a graph
-codegraph serve          # MCP server on stdio
+codegraph instructions    # preview the optional agent instructions
+codegraph serve           # MCP server on stdio
 ```
+
+Migration leaves the index configuration and history in place. Restart MCP
+after changing paths. If an earlier installation changed application packages,
+restore them separately from the application's pinned requirements.
+
+Builds reuse unchanged files by hash. With unchanged inputs and static
+analysis, a repeat build also skips resolution, bridges and enrichment.
+Use `--verbose` for phase timings and `--full` for a clean rebuild.
 
 ## Agent usage
 
@@ -79,6 +95,12 @@ inspect the last week or add `--json` for a machine-readable report. One
 session is one stdio server process with a recorded call. The client name
 comes from MCP. An error counts a failed MCP request. An empty search result
 is a successful call.
+
+Each `context` request counts once, even if it runs several graph queries.
+Reports break down its selected lookup modes and show result flags, repeated
+targets within sessions, serving versions, median and p95 latency. JSON also
+includes per-call details when available. Older entries retain their original
+counts and show unknown versions and modes.
 
 Counts are recorded locally from the first call to the updated server. Already
 running clients need to reconnect. The history lives beside the graph in
@@ -134,8 +156,15 @@ untracked files Git does not ignore. The `include`, `languages`, and `exclude`
 filters still apply. Without Git, those filters apply to the filesystem walk.
 
 `frontend_api_dir` can also name a single file such as `frontend/src/api.ts`.
-FastAPI route indexing also works without a frontend. For custom TypeScript
-wrappers, declare how their calls encode the path and method:
+FastAPI route indexing also works without a frontend. For TypeScript, Codegraph
+detects simple `fetch` wrappers and follows resolved imports, path and
+options arguments, request objects and some React bindings. These include
+`useCallback`, a single local context provider, callback parameters, refs,
+returned methods and destructured JSX props. Inferred calls carry the
+`[heuristic]` label. Ambiguous prefixes or multiple providers can prevent a link.
+
+To override the detected prefix or describe custom wrappers explicitly,
+configure the bridge as follows.
 
 ```toml
 [bridge]
@@ -238,7 +267,7 @@ in a browser. Re-run the command to refresh the snapshot after a build.
 ## Connecting an agent
 
 The server speaks MCP over stdio, so any MCP client can run it. Every path
-`codegraph init` writes is absolute — the executable that ran it, and the
+`codegraph init` writes is absolute — the shared executable when available, and the
 config it just generated — because an agent launches the server with the
 system PATH and knows nothing about the virtualenv codegraph lives in. A bare
 `codegraph` there is not found, and the server dies before it can say why.
@@ -254,7 +283,7 @@ matters as much as the first:
   "mcpServers": {
     "codegraph": {
       "type": "stdio",
-      "command": "C:/project/venv/Scripts/codegraph.exe",
+      "command": "C:/Users/me/AppData/Local/Codegraph/venv/Scripts/codegraph.exe",
       "args": ["serve", "--config", "C:/project/.codegraph.toml"]
     }
   }
@@ -290,7 +319,7 @@ Settings → Developer → Edit Config. `init` does not write this one:
 {
   "mcpServers": {
     "codegraph": {
-      "command": "C:/project/venv/Scripts/codegraph.exe",
+      "command": "C:/Users/me/AppData/Local/Codegraph/venv/Scripts/codegraph.exe",
       "args": ["serve", "--config", "C:/project/.codegraph.toml"]
     }
   }
@@ -303,7 +332,7 @@ Settings → Developer → Edit Config. `init` does not write this one:
 ```toml
 [mcp_servers.codegraph]
 enabled = true
-command = 'C:\project\venv\Scripts\codegraph.exe'
+command = 'C:\Users\me\AppData\Local\Codegraph\venv\Scripts\codegraph.exe'
 args = [
     'serve',
     '--config',
@@ -314,8 +343,8 @@ startup_timeout_sec = 30
 ```
 
 `cwd` is pinned too, because Codex launches the server with no project
-context at all. The block also pre-approves every tool the server exposes;
-without that, Codex stops and asks before each one. The same block works in the
+context at all. Generated Codex settings pre-approve read tools. Index updates
+remain subject to client approval. The same block works in the
 global `~/.codex/config.toml` if you would rather keep it there — give each
 project a distinct table name (`[mcp_servers.codegraph_shop]`) since that file
 is shared.
@@ -382,8 +411,12 @@ session, and everything in it competes for the same context as the work.
 | `get_imports(path)` | to map module boundaries and blast radius |
 | `get_neighbors(name, depth=1)` | to get context around an unfamiliar symbol |
 | `trace_endpoint(path_or_name)` | to follow one HTTP route end to end |
+| `trace_operation(name)` | follow a queued RPC operation and its receipt |
+| `get_index_status()` | check freshness and parse problems without changing the graph |
+| `update_index()` | explicitly rebuild the local index after source edits |
 
-The tools open SQLite read-only. `context` limits the returned text to the
+Query tools open SQLite read-only. `update_index` writes the graph.
+Reconnect after changing project settings. `context` limits the returned text to the
 specified number of `o200k_base` tokens, including a final ellipsis when lines
 are omitted. The MCP envelope and the client's tokenizer can affect actual usage.
 Quote an identifier in backticks to give it priority over other words in a
@@ -430,13 +463,20 @@ are marked heuristic because subclasses can override a method at runtime.
 A call to a Python parameter can point to its statically identifiable default
 function. That edge is heuristic because callers can pass another callable.
 A qualified receiver alone cannot establish an exact same-file match.
-For deeper Python type inference, install the `semantic` extra
-(`python -m pip install -e ".[semantic]"` in this checkout) and set
+The installer includes optional Jedi analysis. For deeper Python inference, set
 `python_semantics = true` under `[index]` in the target project. A build then
 asks Jedi about unresolved or heuristic member calls with indexed candidate
 names. It accepts a single matching method declaration in the index. These
 inferred targets retain the heuristic label. The default build skips this
-additional analysis.
+additional analysis. Set `python_interpreter` under `[index]` to select the
+project interpreter explicitly. Otherwise Codegraph checks `.venv` and `venv`.
+
+The resolver also tracks simple constructor bindings, typed receivers and
+inherited methods. JSX rendering and callback passing have distinct edges.
+Simple fetch wrappers can link UI requests to FastAPI routes. SQLAlchemy
+model and column references provide evidence for reads and writes where
+static analysis identifies the model. Check inferred links at their source.
+
 Resolution checks a local declaration for a bare name, explicit imports, a
 project-globally unique name (heuristic), otherwise unresolved with the raw
 target name kept. Re-export chains are followed to the real declaration, so

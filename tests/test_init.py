@@ -354,10 +354,14 @@ def test_codex_paths_are_absolute_and_real(fresh: Path):
     assert Path(entry["cwd"]).is_dir()
 
 
-def test_codex_pre_approves_every_tool_the_server_registers(fresh: Path):
+def test_codex_pre_approves_only_read_tools(fresh: Path):
     """A tool missing from the table is one Codex stops and asks about, every time."""
     init_project(fresh, clients=["codex"])
-    assert set(codex_table(fresh)["tools"]) == set(SERVER_TOOLS) == registered_tools()
+    assert (
+        set(codex_table(fresh)["tools"])
+        == set(SERVER_TOOLS)
+        == registered_tools() - {"update_index"}
+    )
 
 
 def test_the_executable_is_this_codegraph(fresh: Path):
@@ -531,7 +535,8 @@ def test_cli_init_reports_what_it_did(fresh: Path, capsys: pytest.CaptureFixture
     assert "approved for claude in .claude/settings.local.json" in output
     assert "registered for codex in .codex/config.toml" in output
     assert "added .codegraph/, .codex/, .mcp.json, .claude/ to .gitignore" in output
-    assert "next: codegraph build" in output
+    assert "next: codegraph build" not in output
+    assert (fresh / ".codegraph/graph.db").is_file()
     assert "restart the agent" in output
 
 

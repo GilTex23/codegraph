@@ -4,26 +4,27 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codegraph"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Local code-graph indexer with an MCP server, for token-efficient codebase exploration by AI agents."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
-dependencies = [
-    "tree-sitter>=0.24",
-    "tree-sitter-typescript>=0.23",
-    "tree-sitter-php>=0.23",
-    "mcp>=2.0.0",
-    "puretiktoken>=0.2.1,<1",
-    "PyYAML>=6,<7",
-]
+dependencies = ["puretiktoken>=0.2.1,<1"]
+
+[tool.hatch.version]
+path = "src/codegraph/__init__.py"
 
 [project.optional-dependencies]
+mcp = ["mcp>=2.0.0,<3"]
+typescript = ["tree-sitter>=0.24", "tree-sitter-typescript>=0.23"]
+php = ["tree-sitter>=0.24", "tree-sitter-php>=0.23"]
+deployment = ["PyYAML>=6,<7"]
+all = ["codegraph[mcp,typescript,php,deployment,semantic]"]
 semantic = ["jedi>=0.19.2,<0.20"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
-    "jedi>=0.19.2,<0.20",
+    "codegraph[all]",
 ]
 
 [project.scripts]

@@ -30,9 +30,11 @@ from pathlib import PurePosixPath
 
 from ..config import Config
 from ..db import Database
-from .http_frontend import HTTP_METHODS
+from .http_flow import infer_wrappers
+from .http_frontend import HTTP_METHODS, discover_wrappers
 from .http_frontend import find_api_calls as _find_api_calls
 from .resolver import python_module_keys
+from .snapshot import python_tree
 from .unix_rpc import RPCGraph
 from .walker import read_source
 
@@ -92,16 +94,7 @@ def run_bridge(db: Database, config: Config) -> BridgeStats:
     if not config.bridge.enabled:
         return stats
 
-    with db.transaction() as conn:
-        # Whatever a previous run of any framework pack wrote is regenerated
-        # wholesale, so switching frameworks cannot leave orphans behind.
-        conn.execute(
-            "DELETE FROM edges WHERE type IN ('handles', 'calls_api', 'renders', "
-            "'rpc_client', 'rpc_socket', 'rpc_handler') "
-            "OR dst_id IN (SELECT id FROM nodes WHERE type IN ('endpoint', 'hook'))"
-        )
-        conn.execute("DELETE FROM nodes WHERE type IN ('endpoint', 'hook')")
-
+    with db.transaction():
         if config.bridge.backend_framework == "wordpress":
             from .wordpress import run_wordpress
 
@@ -114,7 +107,7 @@ def run_bridge(db: Database, config: Config) -> BridgeStats:
             return stats
 
         endpoints = _index_backend(db, config, stats)
-        if config.bridge.frontend_api_dir or config.bridge.frontend_wrappers:
+        if endpoints or config.bridge.frontend_api_dir or config.bridge.frontend_wrappers:
             _index_frontend(db, config, endpoints, stats)
 
     return stats
@@ -137,7 +130,7 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
     for rel_path in python_files:
         abs_path = config.root / rel_path
         try:
-            tree = ast.parse(read_source(abs_path), filename=rel_path)
+            tree = python_tree(read_source(abs_path), filename=rel_path)
         except (OSError, SyntaxError, ValueError):
             continue
         _scan_fastapi_module(tree, rel_path, routers, inclusions, routes, rpc)
@@ -146,35 +139,37 @@ def _index_backend(db: Database, config: Config, stats: BridgeStats) -> list[_En
 
     endpoints: list[_Endpoint] = []
     for route in dict.fromkeys(routes):
-        prefix = prefixes.get((route.file_path, route.router_var), "")
-        full_path = _join_path(prefix, route.path)
-        file_id = python_files[route.file_path]
-        node_id = _insert_endpoint(db, file_id, route, full_path)
-        stats.endpoints += 1
-        if rpc is not None and route.rpc_operation:
-            rpc.connect(db, node_id, route.rpc_operation, route.line)
-        endpoints.append(
-            _Endpoint(node_id=node_id, method=route.method, normalized=_normalize_path(full_path))
-        )
-        handler_id = (
-            _handler_node_id(db, file_id, route.handler, route.handler_line)
-            if route.handler_line is not None
-            else None
-        )
-        db.conn.execute(
-            "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
-            "confidence) VALUES (?, ?, ?, ?, 'handles', ?, ?, 'exact')",
-            (
-                node_id,
-                handler_id,
-                route.handler,
-                f"{route.file_path}::{route.handler}",
-                route.line,
-                1 if handler_id else 0,
-            ),
-        )
-        if handler_id:
-            stats.handled += 1
+        for prefix in prefixes.get((route.file_path, route.router_var), ("",)):
+            full_path = _join_path(prefix, route.path)
+            file_id = python_files[route.file_path]
+            node_id = _insert_endpoint(db, file_id, route, full_path)
+            stats.endpoints += 1
+            if rpc is not None and route.rpc_operation:
+                rpc.connect(db, node_id, route.rpc_operation, route.line)
+            endpoints.append(
+                _Endpoint(
+                    node_id=node_id, method=route.method, normalized=_normalize_path(full_path)
+                )
+            )
+            handler_id = (
+                _handler_node_id(db, file_id, route.handler, route.handler_line)
+                if route.handler_line is not None
+                else None
+            )
+            db.conn.execute(
+                "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
+                "confidence) VALUES (?, ?, ?, ?, 'handles', ?, ?, 'exact')",
+                (
+                    node_id,
+                    handler_id,
+                    route.handler,
+                    f"{route.file_path}::{route.handler}",
+                    route.line,
+                    1 if handler_id else 0,
+                ),
+            )
+            if handler_id:
+                stats.handled += 1
     return endpoints
 
 
@@ -461,39 +456,28 @@ def _resolve_prefixes(
     routers: dict[tuple[str, str], _Router],
     inclusions: list[_Inclusion],
     aliases: dict[str, dict[str, str]],
-) -> dict[tuple[str, str], str]:
-    """Combine a router's own prefix with every prefix it is included under."""
+) -> dict[tuple[str, str], list[str]]:
     module_index: dict[str, list[str]] = {}
     for file_path, _ in routers:
-        for key in python_module_keys(file_path):
-            module_index.setdefault(key, []).append(file_path)
-
-    # child key -> (parent key, prefix contributed by the include_router call)
-    parents: dict[tuple[str, str], tuple[tuple[str, str], str]] = {}
+        for name in python_module_keys(file_path):
+            module_index.setdefault(name, []).append(file_path)
+    parents = {}
     for inclusion in inclusions:
         child = _match_child_router(inclusion, routers, module_index, aliases)
-        if child is None or child in parents:
-            continue
-        parents[child] = (inclusion.parent, inclusion.prefix)
+        if child is not None:
+            parents.setdefault(child, []).append((inclusion.parent, inclusion.prefix))
 
-    resolved: dict[tuple[str, str], str] = {}
-    for key, router in routers.items():
-        chain: list[str] = [router.prefix]
-        current = key
-        for _ in range(8):  # depth guard, also breaks include cycles
-            entry = parents.get(current)
-            if entry is None:
-                break
-            parent_key, prefix = entry
-            parent = routers.get(parent_key)
-            chain.append(prefix)
-            if parent is not None:
-                chain.append(parent.prefix)
-            if parent_key == current:
-                break
-            current = parent_key
-        resolved[key] = "".join(part.rstrip("/") for part in reversed(chain) if part)
-    return resolved
+    def paths(key, visited):
+        if key in visited:
+            return
+        suffix = routers[key].prefix.rstrip("/") if key in routers else ""
+        if key not in parents:
+            yield suffix
+        for parent, mount in parents.get(key, ()):
+            for prefix in paths(parent, visited | {key}):
+                yield prefix + mount.rstrip("/") + suffix
+
+    return {key: sorted(set(paths(key, set()))) for key in routers}
 
 
 def _match_child_router(
@@ -589,6 +573,19 @@ def _index_frontend(
         "SELECT id, path, language FROM files WHERE language IN ('typescript', 'tsx')"
     ).fetchall()
 
+    # Bind automatic wrappers to resolved calls, including renamed imports.
+    # An unrelated function of the same name must not acquire HTTP edges.
+    declarations = {}
+    for row in rows:
+        path = row["path"]
+        if api_dir and path != api_dir and not path.startswith(api_dir + "/"):
+            continue
+        source = read_source(config.root / path)
+        if "fetch" in source:
+            for name, binding in discover_wrappers(source, row["language"], file_path=path).items():
+                declarations[(row["id"], name)] = binding
+    inferred = infer_wrappers(db, config, rows, declarations)
+
     for row in rows:
         rel_path: str = row["path"]
         direct = bool(config.bridge.frontend_api_dir) and (
@@ -597,21 +594,32 @@ def _index_frontend(
         wrappers = config.bridge.frontend_wrappers
         if wrapper_dir and not rel_path.startswith(wrapper_dir + "/"):
             wrappers = {}
-        if not direct and not wrappers:
+        auto = inferred.get(row["id"], {})
+        if not direct and not wrappers and not auto:
             continue
         abs_path = config.root / rel_path
         try:
             source = read_source(abs_path)
         except OSError:
             continue
+        inferred_calls = set()
         for method, raw_path, line in _find_api_calls(
-            source, row["language"], wrappers, config.bridge.frontend_base_path, direct=direct
+            source,
+            row["language"],
+            wrappers,
+            config.bridge.frontend_base_path,
+            direct=direct,
+            file_path=rel_path,
+            inferred=auto,
+            inferred_calls=inferred_calls,
         ):
             stats.api_calls += 1
             src_id = _enclosing_node_id(db, row["id"], line)
             if src_id is None:
                 continue
             match, confidence = _match_endpoint(endpoints, method, raw_path)
+            if (method, raw_path, line) in inferred_calls:
+                confidence = "heuristic"
             db.conn.execute(
                 "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, resolved, "
                 "confidence) VALUES (?, ?, ?, ?, 'calls_api', ?, ?, ?)",

@@ -11,6 +11,7 @@ from sqlite3 import Row
 from ..config import Config
 from ..db import Database
 from .resolver import python_module_keys
+from .snapshot import python_tree
 from .walker import hash_text, read_source
 
 Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -99,7 +100,7 @@ class PythonEvidence:
                 source = read_source(config.root / file["path"])
                 if hash_text(source) != file["content_hash"]:
                     continue
-                tree = ast.parse(source, filename=file["path"])
+                tree = python_tree(source, filename=file["path"])
             except (OSError, SyntaxError, ValueError):
                 continue
             file_id = file["id"]

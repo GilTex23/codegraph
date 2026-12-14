@@ -13,6 +13,8 @@ from codegraph.server.mcp_server import build_server
 from codegraph.server.tools import GraphTools, _normalize_domain, split_identifier
 
 EXPECTED_TOOLS = {
+    "get_index_status",
+    "update_index",
     "context",
     "search_symbol",
     "get_definition",

@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .. import __version__
@@ -21,12 +22,11 @@ from ..db import Database
 from ..models import ParseResult
 from .bridge import BridgeStats, run_bridge
 from .deployment import parse_deployment, resolve_deployment
-from .enrichment import enrich
-from .php_parser import parse_php
+from .enrichment import clear_derived, enrich
 from .python_parser import parse_python
 from .python_semantics import PythonSemantics
-from .resolver import ResolveStats, resolve
-from .ts_parser import parse_typescript
+from .resolver import resolve
+from .snapshot import activate, inputs
 from .walker import DEPLOYMENT_LANGUAGES, walk
 
 __all__ = ["BuildSummary", "build"]
@@ -35,6 +35,8 @@ __all__ = ["BuildSummary", "build"]
 @dataclass(slots=True)
 class BuildSummary:
     forced_full: bool = False
+    cached: bool = False
+    timings: dict[str, float] = field(default_factory=dict)
     parsed: int = 0
     unchanged: int = 0
     removed: int = 0
@@ -83,6 +85,8 @@ class BuildSummary:
             lines.extend(f"  - {item}" for item in items[:10])
             if len(items) > 10:
                 lines.append(f"  ... and {len(items) - 10} more")
+        if self.cached:
+            lines.append("unchanged snapshot, reused graph")
         if self.forced_full:
             lines.append("(rebuilt from scratch: codegraph itself changed)")
         lines.append(f"done in {self.duration_seconds:.2f}s")
@@ -128,9 +132,13 @@ def parse_source(rel_path: str, source: str, language: str) -> ParseResult:
     if language == "python":
         return parse_python(rel_path, source)
     if language == "php":
+        from .php_parser import parse_php
+
         return parse_php(rel_path, source)
     if language in DEPLOYMENT_LANGUAGES:
         return parse_deployment(rel_path, source, language)
+    from .ts_parser import parse_typescript
+
     return parse_typescript(rel_path, source, language)
 
 
@@ -144,7 +152,11 @@ def build(
     """Index the project described by ``config`` into its graph database."""
     started = time.perf_counter()
     summary = BuildSummary()
-    semantics = PythonSemantics(config.root) if config.index.python_semantics else None
+    semantics = (
+        PythonSemantics(config.root, config.index.python_interpreter)
+        if config.index.python_semantics
+        else None
+    )
 
     # A codegraph upgrade can change how names resolve or what the parsers
     # extract, and unchanged files are otherwise never revisited.  Rebuild once,
@@ -162,49 +174,113 @@ def build(
     )
     summary.problems.extend(f"{item.path}: {item.reason}" for item in skipped)
 
-    with Database.open(config.db_path, reset=full) as db:
-        existing = db.all_files()
-
+    digest, aliases, parser_key = inputs(config, discovered)
+    summary.timings["discovery"] = time.perf_counter() - started
+    with (
+        Database.open(config.db_path, reset=full) as db,
+        activate(discovered, aliases, bridge=config.bridge.enabled),
+    ):
         with db.transaction():
-            for file in discovered:
-                previous = existing.get(file.path)
-                if previous is not None and previous.content_hash == file.content_hash:
-                    summary.unchanged += 1
-                    continue
-                file_id = db.upsert_file(
-                    file.path, file.language, file.content_hash, file.size_bytes
+            cached = db.get_meta("summary")
+            if (
+                not full
+                and not config.index.python_semantics
+                and cached
+                and db.get_meta("inputs") == digest
+            ):
+                fields = json.loads(cached)
+                summary = BuildSummary(
+                    **fields,
+                    unchanged=len(discovered),
+                    cached=True,
+                    problems=summary.problems,
+                    timings=summary.timings,
                 )
-                result = parse_source(file.path, file.content, file.language)
-                db.write_parse_result(file_id, result)
-                summary.parsed += 1
-                summary.parse_errors.extend(result.errors)
-                if verbose:
-                    log(f"  parsed {file.path} ({len(result.nodes)} nodes)")
-
-            discovered_paths = {file.path for file in discovered}
-            stale = [path for path in existing if path not in discovered_paths]
-            summary.removed = db.delete_files(stale)
-            if verbose:
-                for path in stale:
-                    log(f"  removed {path}")
-
-        resolve_stats: ResolveStats = resolve(db, config.root, semantics)
-        summary.heuristic_edges = resolve_stats.heuristic
-        summary.dropped_builtin_edges = resolve_stats.dropped_builtins
-        summary.external_edges = resolve_stats.external
-        summary.heuristic_edges += resolve_deployment(db)
-
-        summary.bridge = run_bridge(db, config)
-        enrich(db, config)
-
-        db.set_meta("codegraph_version", __version__)
-        db.set_meta("codegraph_build", source_fingerprint())
-        counts = db.counts()
-        summary.files = counts["files"]
-        summary.nodes = counts["nodes"]
-        summary.edges = counts["edges"]
-        summary.unresolved_edges = counts["unresolved_edges"]
-        db.optimize()
-
+                summary.bridge = BridgeStats(**fields["bridge"])
+            else:
+                _update(
+                    config,
+                    db,
+                    discovered,
+                    summary,
+                    semantics,
+                    log if verbose else None,
+                    reparse=db.get_meta("parser_key") != parser_key,
+                )
+                db.set_meta("parser_key", parser_key)
+                db.set_meta("codegraph_version", __version__)
+                db.set_meta("codegraph_build", source_fingerprint())
+                db.set_meta("inputs", digest)
+                db.set_meta(
+                    "summary",
+                    json.dumps(
+                        {
+                            k: v
+                            for k, v in asdict(summary).items()
+                            if k
+                            not in {
+                                "parsed",
+                                "unchanged",
+                                "removed",
+                                "forced_full",
+                                "cached",
+                                "duration_seconds",
+                                "problems",
+                                "timings",
+                            }
+                        }
+                    ),
+                )
+        if not summary.cached:
+            db.optimize()
     summary.duration_seconds = time.perf_counter() - started
+    if verbose:
+        log("phases (ms): " + ", ".join(f"{k}={v * 1000:.1f}" for k, v in summary.timings.items()))
     return summary
+
+
+def _update(config, db, discovered, summary, semantics, log, *, reparse):
+    start = time.perf_counter()
+    clear_derived(db)
+    existing = db.all_files()
+    errors = json.loads(db.get_meta("parse_errors") or "{}")
+    stale = sorted(set(existing) - {f.path for f in discovered})
+    summary.removed = db.delete_files(stale)
+    for path in stale:
+        errors.pop(path, None)
+        if log:
+            log(f"  removed {path}")
+    for file in discovered:
+        previous = existing.get(file.path)
+        if not reparse and previous and previous.content_hash == file.content_hash:
+            summary.unchanged += 1
+        else:
+            file_id = db.upsert_file(file.path, file.language, file.content_hash, file.size_bytes)
+            result = parse_source(file.path, file.content, file.language)
+            db.write_parse_result(file_id, result)
+            summary.parsed += 1
+            errors.pop(file.path, None)
+            if result.errors:
+                errors[file.path] = result.errors
+            if log:
+                log(f"  parsed {file.path} ({len(result.nodes)} nodes)")
+        summary.parse_errors.extend(errors.get(file.path, ()))
+    db.set_meta("parse_errors", json.dumps(errors))
+    summary.timings["parse_and_write"] = time.perf_counter() - start
+    start = time.perf_counter()
+    stats = resolve(db, config.root, semantics)
+    summary.dropped_builtin_edges = stats.dropped_builtins
+    resolve_deployment(db)
+    summary.timings["resolve"] = time.perf_counter() - start
+    start = time.perf_counter()
+    summary.bridge = run_bridge(db, config)
+    summary.timings["bridge"] = time.perf_counter() - start
+    start = time.perf_counter()
+    enrich(db, config)
+    summary.timings["enrich"] = time.perf_counter() - start
+    counts = db.counts()
+    for key, value in counts.items():
+        setattr(summary, key, value)
+    summary.heuristic_edges = db.conn.execute(
+        "SELECT count(*) FROM edges WHERE confidence='heuristic' AND resolved=1"
+    ).fetchone()[0]

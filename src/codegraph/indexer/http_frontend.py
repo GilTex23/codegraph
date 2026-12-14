@@ -4,10 +4,102 @@ from __future__ import annotations
 
 import re
 
+from .snapshot import typescript_tree
+
 HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
 
 # A literal that plausibly names an API path.
 _PATH_LIKE = re.compile(r"^/[^\s?#]*(?:[?#].*)?$")
+
+
+def call_target(node):
+    # Tree-sitter can attach await to the identifier of an awaited generic call.
+    target = node.child_by_field_name("function")
+    if target and target.type == "await_expression" and len(target.named_children) == 1:
+        target = target.named_children[0]
+    return target
+
+
+def discover_wrappers(
+    source: str, language: str, *, file_path: str | None = None
+) -> dict[str, tuple[str, str]]:
+    """Named fetch wrappers with a statically visible path parameter and prefix."""
+    tree, data = typescript_tree(file_path, source, language)
+    wrappers = {}
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.named_children)
+        if node.type != "call_expression":
+            continue
+        callee = call_target(node)
+        args = node.child_by_field_name("arguments")
+        if not callee or _ts_text(callee, data) != "fetch" or not args or not args.named_children:
+            continue
+        fn = node.parent
+        while fn and fn.type not in (
+            "function_declaration",
+            "function_expression",
+            "arrow_function",
+            "method_definition",
+        ):
+            fn = fn.parent
+        if not fn or fn.type == "method_definition":
+            continue
+        name = fn.child_by_field_name("name")
+        scope = fn.parent
+        if scope.type == "variable_declarator":
+            name = scope.child_by_field_name("name")
+            scope = scope.parent.parent
+        if scope and scope.type == "export_statement":
+            scope = scope.parent
+        # The seed table is keyed by module and exported or local top-level name.
+        if not scope or scope.type != "program" or not name:
+            continue
+        params = fn.child_by_field_name("parameters")
+        if param := fn.child_by_field_name("parameter"):
+            names = [_ts_text(param, data)]
+        elif params:
+            names = [
+                _ts_text(p, data)
+                for arg in params.named_children
+                if (p := arg.child_by_field_name("pattern"))
+            ]
+        else:
+            continue
+        if not names or "fetch" in names:
+            continue
+        path = args.named_children[0]
+        prefix = ""
+        operator = path.child_by_field_name("operator")
+        if path.type == "binary_expression" and operator and operator.type == "+":
+            prefix = _ts_string(path.child_by_field_name("left"), data)
+            path = path.child_by_field_name("right")
+        if prefix is None or (prefix and not prefix.startswith("/")) or path is None:
+            continue
+        value = _ts_text(path, data)
+        opts = args.named_children[1] if len(args.named_children) > 1 else None
+        method = _object_field(opts, "method", data)
+        if (
+            value == names[0] + ".path"
+            and method
+            and _ts_text(method, data) == names[0] + ".method"
+        ):
+            kind = "request-object"
+        elif value == names[0]:
+            if opts is None:
+                kind = "get"
+            elif len(names) > 1 and (
+                _ts_text(opts, data) == names[1]
+                or (method and _ts_text(method, data).replace("?.", ".") == names[1] + ".method")
+            ):
+                kind = "path-options"
+            else:
+                continue
+        else:
+            continue
+        wrappers.setdefault(_ts_text(name, data), set()).add((kind, prefix))
+    return {key: next(iter(values)) for key, values in wrappers.items() if len(values) == 1}
 
 
 def find_api_calls(
@@ -17,12 +109,13 @@ def find_api_calls(
     base_path: str = "",
     *,
     direct: bool = True,
+    file_path: str | None = None,
+    inferred: dict[int, tuple[str, str]] | None = None,
+    inferred_calls: set | None = None,
 ) -> list[tuple[str | None, str, int]]:
     """``client.get('/tasks')`` / ``fetch(`/tasks/${id}`)`` -> (METHOD, path, line)."""
-    from .ts_parser import parse_tree  # local import: keeps grammar loading lazy
-
     kind = "tsx" if language == "tsx" else "typescript"
-    tree, data = parse_tree(kind, source.encode("utf-8"))
+    tree, data = typescript_tree(file_path, source, kind)
 
     found: list[tuple[str | None, str, int]] = []
     stack = [tree.root_node]
@@ -32,16 +125,24 @@ def find_api_calls(
             stack.append(child)
         if node.type != "call_expression":
             continue
-        callee = node.child_by_field_name("function")
+        callee = call_target(node)
         arguments = node.child_by_field_name("arguments")
         if callee is None or arguments is None:
             continue
         args = [arg for arg in arguments.named_children if arg.type != "comment"]
-        wrapper = (wrappers or {}).get(_ts_text(callee, data))
+        name = _ts_text(callee, data)
+        wrapper = (wrappers or {}).get(name)
+        prefix = base_path
+        if not wrapper and inferred:
+            wrapper, detected = inferred.get(node.start_byte, (None, ""))
+            prefix = base_path or detected
         if wrapper and args:
             path, method = _wrapper_request(args, wrapper, data)
             if path and method and _PATH_LIKE.match(path):
-                found.append((method, base_path.rstrip("/") + path, node.start_point[0] + 1))
+                entry = (method, prefix.rstrip("/") + path, node.start_point[0] + 1)
+                found.append(entry)
+                if inferred_calls is not None and name not in (wrappers or {}):
+                    inferred_calls.add(entry)
             continue
         method = _http_method_of(callee, data) if direct else None
         if method is None:
@@ -73,12 +174,38 @@ def _wrapper_request(args, kind: str, data: bytes) -> tuple[str | None, str | No
     return _ts_string(args[0], data), _request_method(options, data)
 
 
+def _spread_can_override(spread, key: str, data: bytes) -> bool:
+    """A conditional spread of known, unrelated fields preserves earlier options."""
+    value = spread.named_children[-1] if spread.named_children else None
+    while value and value.type == "parenthesized_expression":
+        value = value.named_children[-1] if value.named_children else None
+    if value and value.type == "binary_expression":
+        operator = value.child_by_field_name("operator")
+        if operator and operator.type == "&&":
+            value = value.child_by_field_name("right")
+    if not value or value.type != "object":
+        return True
+    for field in value.named_children:
+        if field.type == "comment":
+            continue
+        name = field.child_by_field_name("key") if field.type == "pair" else None
+        if (
+            not name
+            or name.type == "computed_property_name"
+            or _ts_text(name, data).strip("\"'") == key
+        ):
+            return True
+    return False
+
+
 def _object_field(node, key: str, data: bytes):
     if node is None or node.type != "object":
         return None
     for field in reversed(node.named_children):
         if field.type == "spread_element":
-            return None
+            if _spread_can_override(field, key, data):
+                return None
+            continue
         if field.type == "shorthand_property_identifier" and _ts_text(field, data) == key:
             return field
         if field.type == "pair":

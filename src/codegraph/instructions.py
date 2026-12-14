@@ -47,6 +47,7 @@ _ROWS: tuple[tuple[str, str], ...] = (
     ("what is in a file", 'get_file_outline("path")'),
     ("which file do I want", 'get_directory_outline("path")'),
     ("module boundaries", 'get_imports("path")'),
+    ("check index freshness", "get_index_status()"),
     ("what I am editing and what it breaks", "get_change_impact()"),
 )
 _ENDPOINT_ROW = ("an HTTP route end to end", 'trace_endpoint("/orders/{id}")')
@@ -59,6 +60,8 @@ def render(config: Config) -> str:
     rows = [*_ROWS]
     if has_endpoints:
         rows.append(_ENDPOINT_ROW)
+    if config.bridge.unix_rpc and config.bridge.unix_rpc.async_operations:
+        rows.append(("queued RPC operation", 'trace_operation("name")'))
 
     lines = [
         MARKER_START,

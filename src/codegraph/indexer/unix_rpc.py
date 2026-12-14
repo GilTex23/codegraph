@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ..config import Config
 from ..db import Database
 from .evidence import Evidence
+from .snapshot import python_tree
 from .walker import read_source
 
 
@@ -68,7 +69,10 @@ class RPCGraph:
                 operation: (
                     members[name],
                     Evidence(
-                        dispatcher["file_id"], line, "Literal RPC dispatch branch", condition,
+                        dispatcher["file_id"],
+                        line,
+                        "Literal RPC dispatch branch",
+                        condition,
                         "heuristic",
                     ),
                 )
@@ -88,7 +92,9 @@ class RPCGraph:
         # The transport was declared in project settings and can be overridden
         # in application code. The receiver is inferred from a dispatch branch.
         Evidence(
-            self.factory_file_id, line, "HTTP registration names this RPC operation",
+            self.factory_file_id,
+            line,
+            "HTTP registration names this RPC operation",
             confidence="heuristic",
         ).edge(db, endpoint, self.client, "rpc_client", operation)
         if operation in self.operations:
@@ -110,7 +116,7 @@ def _dispatch_names(
     config: Config, path: str, line: int, parameter: str
 ) -> dict[str, tuple[str, int, str]]:
     try:
-        tree = ast.parse(read_source(config.root / path), filename=path)
+        tree = python_tree(read_source(config.root / path), filename=path)
     except (OSError, SyntaxError, ValueError):
         return {}
     candidates: dict[str, set[tuple[str, int, str]]] = defaultdict(set)

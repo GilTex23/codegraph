@@ -11,7 +11,8 @@ Written against the ``mcp`` 2.x API (``mcp.server.MCPServer``); the 1.x
 
 from __future__ import annotations
 
-from ..config import Config
+from .. import __version__
+from ..config import Config, ConfigError
 from .tools import GraphTools
 
 INSTRUCTIONS = """\
@@ -34,20 +35,24 @@ A result tagged `[heuristic]` is a candidate inferred from names, types or
 route patterns. Check the call site to confirm it. `third-party` identifies a
 symbol supplied by a library outside the graph.
 
+Use get_index_status() to check freshness. update_index() writes the local graph.
 The graph is a snapshot; re-run `codegraph build` after large edits.
 """
 
 
 def build_server(config: Config):
     """Create the MCP server bound to a project's graph."""
-    from mcp.server import MCPServer
+    try:
+        from mcp.server import MCPServer
+    except ImportError as exc:
+        raise ConfigError("Install codegraph[mcp] to run the MCP server") from exc
 
     from ..usage import UsageRecorder, usage_path
 
     tools = GraphTools(config)
     server = MCPServer(
         name="codegraph",
-        version="0.1.0",
+        version=__version__,
         instructions=INSTRUCTIONS,
         middleware=[UsageRecorder(usage_path(config))] if config.server.record_usage else [],
     )
@@ -186,6 +191,24 @@ def build_server(config: Config):
     def trace_operation(name: str) -> str:
         """Trace a named queued RPC operation from admission through execution and polling."""
         return tools.trace_operation(name)
+
+    @server.tool()
+    def get_index_status() -> str:
+        """Check source and configuration freshness without rebuilding the graph."""
+        from ..diagnostics import status
+
+        return status(config)
+
+    @server.tool()
+    def update_index() -> str:
+        """Write an incremental update to this project's local graph."""
+        from ..config import load_config
+        from ..indexer import build
+
+        if config.source and load_config(config.source) != config:
+            raise ConfigError("Configuration changed. Reconnect MCP before updating.")
+        with tools._lock:
+            return build(config).render()
 
     return server
 

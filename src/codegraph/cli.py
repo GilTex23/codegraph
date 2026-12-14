@@ -31,6 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="write .codegraph.toml, ignore the index, register the MCP server"
     )
     init.add_argument("path", nargs="?", type=Path, default=Path("."), help="project root")
+    init.add_argument("--no-build", action="store_true", help="configure without indexing")
+    for name in ("doctor", "migrate"):
+        action = subparsers.add_parser(
+            name, help="check setup" if name == "doctor" else "repair existing MCP paths"
+        )
+        action.add_argument("--config", type=Path)
     init.add_argument("--force", action="store_true", help="replace an existing config")
     init.add_argument("--no-gitignore", action="store_true", help="do not touch .gitignore")
     init.add_argument(
@@ -54,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--config", type=Path, help="path to .codegraph.toml")
 
     stats = subparsers.add_parser("stats", help="what is in the graph")
+    stats.add_argument("--quality", action="store_true", help="report resolution quality")
     stats.add_argument("--config", type=Path, help="path to .codegraph.toml")
 
     usage = subparsers.add_parser("usage", help="show how agents used this project's MCP tools")
@@ -103,21 +110,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     # init runs before any config exists, so it does not load one.
-    if args.command == "init":
-        return _cmd_init(args)
-
     try:
+        if args.command == "init":
+            return _cmd_init(args)
         config = load_config(args.config)
-    except ConfigError as error:
+    except (ConfigError, OSError, sqlite3.Error, SchemaVersionError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
     try:
+        if args.command in {"doctor", "migrate"}:
+            from .diagnostics import diagnose
+            from .registration import registrations
+
+            ok = registrations(config, migrate=args.command == "migrate")
+            if args.command == "doctor":
+                ok = diagnose(config) and ok
+            return 0 if ok else 1
         if args.command == "build":
             return _cmd_build(config, full=args.full, verbose=args.verbose)
         if args.command == "serve":
             return _cmd_serve(config)
         if args.command == "stats":
+            if args.quality:
+                from .diagnostics import quality
+
+                print(quality(config))
+                return 0
             return _cmd_stats(config)
         if args.command == "usage":
             return _cmd_usage(config, args)
@@ -157,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (SchemaVersionError, ConfigError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    except FileNotFoundError as error:
+    except (FileNotFoundError, UnicodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     except (sqlite3.OperationalError, PermissionError) as error:
@@ -169,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"another codegraph. Close it and retry.",
             file=sys.stderr,
         )
+        return 2
+    except OSError as error:
+        print(f"error: {error}", file=sys.stderr)
         return 2
     return 0
 
@@ -195,7 +217,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
         update_gitignore=not args.no_gitignore,
         clients=clients,
     )
-    print(render_report(result))
+    print(render_report(result, no_build=args.no_build))
+    if args.no_build:
+        return 0
+    config = load_config(result.config_path)
+    _cmd_build(config, full=False, verbose=False)
+    if clients != []:
+        from .registration import registrations
+
+        if not registrations(config):
+            return 1
     return 0
 
 

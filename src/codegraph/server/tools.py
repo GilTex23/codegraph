@@ -221,9 +221,9 @@ class GraphTools:
         if len(matches) > 1:
             return self._disambiguate(name, matches)
         rows = self._query(
-            "SELECT sf.path, s.name, s.type, e.line, e.confidence "
+            "SELECT sf.path, s.name, s.type, e.line, e.confidence,e.type AS relation "
             "FROM edges e JOIN nodes s ON s.id = e.src_id JOIN files sf ON sf.id = s.file_id "
-            "WHERE e.type = 'calls' AND e.dst_id = ? AND e.resolved = 1 "
+            "WHERE e.type IN ('calls','jsx_render') AND e.dst_id = ? AND e.resolved = 1 "
             "ORDER BY (e.confidence = 'heuristic'), sf.path, e.line LIMIT ?",
             (matches[0].id if matches else None, self.limit + 1),
         )
@@ -240,6 +240,7 @@ class GraphTools:
             return f"no callers of {name!r}"
         lines = [
             f"{row['name']}  {row['type']}  {row['path']}:{row['line']}"
+            f"{'  [JSX]' if row['relation'] == 'jsx_render' else ''}"
             f"{'  [heuristic]' if row['confidence'] == 'heuristic' else ''}"
             for row in rows[: self.limit]
         ]
@@ -256,7 +257,7 @@ class GraphTools:
             "FROM edges e LEFT JOIN nodes t ON t.id = e.dst_id "
             "LEFT JOIN files tf ON tf.id = t.file_id "
             "WHERE e.type = 'calls' AND e.src_id = ? "
-            "ORDER BY e.line LIMIT ?",
+            "ORDER BY e.resolved DESC, (e.confidence='heuristic'), e.line LIMIT ?",
             (matches[0].id, self.limit + 1),
         )
         if not rows:
@@ -433,8 +434,9 @@ class GraphTools:
                 callers = self._query(
                     "SELECT s.name, sf.path, e.line, e.confidence FROM edges e "
                     "JOIN nodes s ON s.id = e.src_id JOIN files sf ON sf.id = s.file_id "
-                    "WHERE e.type IN ('calls', 'calls_api') AND e.dst_id = ? "
-                    "ORDER BY sf.path LIMIT 6",
+                    "WHERE e.type IN ('calls','calls_api','jsx_render','passes_callback',"
+                    "'passes_prop') AND e.dst_id = ? "
+                    "ORDER BY (e.confidence='heuristic'), sf.path LIMIT 6",
                     (node["id"],),
                 )
                 for caller in callers:
@@ -513,6 +515,7 @@ class GraphTools:
                 break
             placeholders = ",".join("?" * len(frontier))
             rows = self._query(
+                "SELECT * FROM ("
                 "SELECT e.type, e.confidence, 'out' AS direction, t.id, t.name, t.type AS ntype, "
                 "tf.path, t.line_start, e.line AS evidence_line, ef.path AS evidence_path, "
                 "e.evidence, e.condition FROM edges e JOIN nodes t ON t.id = e.dst_id "
@@ -524,7 +527,7 @@ class GraphTools:
                 "FROM edges e JOIN nodes s ON s.id = e.src_id "
                 "JOIN files sf ON sf.id = s.file_id LEFT JOIN files ef ON ef.id=e.evidence_file_id "
                 f"WHERE e.dst_id IN ({placeholders}) "
-                "LIMIT ?",
+                ") ORDER BY (confidence='heuristic'),path,line_start,evidence_line,type LIMIT ?",
                 (*frontier, *frontier, NEIGHBOR_HARD_LIMIT),
             )
             frontier = []
@@ -647,10 +650,11 @@ class GraphTools:
             "LEFT JOIN nodes handler ON handler.id = h.dst_id "
             "WHERE n.type = 'endpoint' AND (n.qualified_name LIKE ? OR n.name LIKE ? "
             "OR handler.name = ? OR handler.qualified_name = ?) "
-            "ORDER BY (n.qualified_name = ?) DESC, n.qualified_name LIMIT ?",
+            "ORDER BY (n.qualified_name = ?) DESC, (n.name = ?) DESC,n.qualified_name LIMIT ?",
             (
                 f"%{path_or_name}%",
                 f"%{path_or_name}%",
+                path_or_name,
                 path_or_name,
                 path_or_name,
                 path_or_name,
@@ -660,6 +664,8 @@ class GraphTools:
         if not endpoints:
             return self._trace_without_bridge(path_or_name)
         exact = [row for row in endpoints if row["qualified_name"] == path_or_name]
+        if not exact:
+            exact = [row for row in endpoints if row["name"] == path_or_name]
         if exact:
             endpoints = exact
 

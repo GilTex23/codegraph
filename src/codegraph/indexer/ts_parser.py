@@ -21,6 +21,7 @@ import re
 from tree_sitter import Language, Node, Parser, Tree
 
 from ..models import NodeBuilder, ParseResult, clip_docstring
+from .snapshot import typescript_tree
 
 MAX_VALUE_PREVIEW = 80
 MAX_SIGNATURE_CHARS = 200
@@ -128,7 +129,7 @@ def parse_typescript(rel_path: str, source: str, language: str = "typescript") -
     builder = NodeBuilder()
     builder.result.language = language
 
-    tree, data = parse_tree(kind, source.encode("utf-8"))
+    tree, data = typescript_tree(rel_path, source, kind)
     extractor = _Extractor(builder, rel_path, data, is_tsx=kind == "tsx")
     extractor.run(tree.root_node)
     return builder.result
@@ -274,6 +275,20 @@ class _Extractor:
             return
 
         declaration = node.child_by_field_name("declaration")
+        if any(c.type == "default" for c in node.children):
+            default = declaration or node.child_by_field_name("value")
+            if default:
+                identifier = (
+                    default if default.type == "identifier" else default.child_by_field_name("name")
+                )
+                if identifier:
+                    self._add_import(
+                        ".",
+                        self._text(identifier),
+                        "default",
+                        node.start_point[0] + 1,
+                        reexport=True,
+                    )
         if declaration is not None:
             self._visit(declaration, parent=parent, scope=scope, exported=True)
             return
@@ -617,21 +632,122 @@ class _Extractor:
             current, current_owner = stack.pop()
             for child in current.named_children:
                 child_owner = self.claimed.get(child.id, current_owner)
-                if child.type == "call_expression":
+                if child.type in ("jsx_opening_element", "jsx_self_closing_element"):
+                    self._jsx(child, child_owner)
+                elif child.type == "call_expression":
                     self._record_call(child, child_owner, "function")
                 elif child.type == "new_expression":
                     self._record_call(child, child_owner, "constructor")
                 stack.append((child, child_owner))
 
+    def _jsx(self, tag, owner):
+        name = tag.child_by_field_name("name")
+        if not name:
+            return
+        short, full = _member_name(name, self.data)
+        if not short or not full or not full[0].isupper():
+            return
+        kind = "jsx_render"
+        if short in ("Provider", "Consumer") and "." in full:
+            kind = "context_" + short.lower()
+            short = full = full.split(".", 1)[0]
+        self.b.add_edge(
+            src_local=owner,
+            type=kind,
+            dst_name=short,
+            dst_full=full,
+            line=tag.start_point[0] + 1,
+            binding_target="" if self._parameter(tag, full.split(".")[0]) else None,
+        )
+        for attribute in tag.named_children:
+            if attribute.type != "jsx_attribute" or attribute.named_child_count != 2:
+                continue
+            key, expr = attribute.named_children
+            if expr.type != "jsx_expression" or expr.named_child_count != 1:
+                continue
+            value = expr.named_children[0]
+            if value.type != "identifier":
+                continue
+            prop = self._text(key)
+            target = self._text(value)
+            kind = "passes_callback" if re.match(r"on[A-Z]", prop) else "passes_prop"
+            self.b.add_edge(
+                src_local=owner,
+                type=kind,
+                dst_name=target,
+                dst_full=target,
+                line=value.start_point[0] + 1,
+                binding_target="" if self._parameter(tag, target) else None,
+            )
+
+    def _parameter(self, call, name):
+        scope = call.parent
+        while scope:
+            params = scope.child_by_field_name("parameters")
+            if params:
+                for arg in params.named_children:
+                    if self._text(arg.child_by_field_name("pattern")) == name:
+                        return arg
+            if self._text(scope.child_by_field_name("parameter")) == name:
+                return scope
+            scope = scope.parent
+        return None
+
+    def _constructed_type(self, call, name):
+        from .http_frontend import _ts_constant
+
+        target = call.child_by_field_name("function")
+        if not target or target.type != "member_expression":
+            return None
+        obj = target.child_by_field_name("object")
+        if not obj or obj.type != "identifier" or self._text(obj) != name:
+            return None
+        expr = _ts_constant(obj, self.data)
+        if expr and expr.type == "new_expression":
+            return self._text(expr.child_by_field_name("constructor"))
+        return None
+
     def _record_call(self, call: Node, owner: int, field: str) -> None:
         target = call.child_by_field_name(field)
         if target is None:
             return
+        if target.type == "import":
+            args = call.child_by_field_name("arguments")
+            if args and args.named_child_count == 1 and args.named_children[0].type == "string":
+                module = self._string_value(args.named_children[0])
+                line = call.start_point[0] + 1
+                self.b.add_edge(src_local=owner, type="imports", dst_name=module, line=line)
+                outer = call.parent
+                while outer and outer.type in ("arrow_function", "arguments", "call_expression"):
+                    if outer.type == "call_expression" and self._text(
+                        outer.child_by_field_name("function")
+                    ) in ("lazy", "React.lazy"):
+                        parent = outer.parent
+                        if parent and parent.type == "variable_declarator":
+                            self._add_import(
+                                module,
+                                "default",
+                                self._text(parent.child_by_field_name("name")),
+                                line,
+                            )
+                    outer = outer.parent
+            return
         short, full = _member_name(target, self.data)
         if short:
+            receiver = full.split(".", 1)[0] if full else short
+            param = self._parameter(call, receiver)
+            annotation = (
+                self._text(param.child_by_field_name("type")).lstrip(": ").strip() if param else ""
+            )
             self.b.add_edge(
                 src_local=owner,
                 type="calls",
+                binding_target="" if param and full == short else None,
+                receiver_type=annotation
+                if full != short and annotation.isidentifier()
+                else self._constructed_type(call, receiver)
+                if full != short and not param
+                else None,
                 dst_name=short,
                 dst_full=full,
                 line=call.start_point[0] + 1,

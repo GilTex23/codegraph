@@ -29,6 +29,7 @@ from pathlib import Path
 
 from ..db import Database
 from .python_semantics import PythonSemantics
+from .snapshot import alias_sources, current
 
 MAX_REEXPORT_DEPTH = 4
 
@@ -142,7 +143,8 @@ class _Resolver:
         self.module_node: dict[int, int] = {}
         self.python_modules: dict[str, list[_File]] = {}
         self.php_by_suffix: dict[str, list[_File]] = {}
-        self.ts_aliases: list[tuple[str, str, list[str]]] = []
+        self.ambiguous_aliases: set[tuple[int, str]] = set()
+        self.ts_aliases: dict[str, list[tuple[str, str, list[str]]]] = {}
 
     # ------------------------------------------------------------------- run
 
@@ -153,9 +155,15 @@ class _Resolver:
 
         with self.db.transaction() as conn:
             conn.execute("UPDATE edges SET dst_id = NULL, resolved = 0, confidence = 'exact'")
+            conn.execute(
+                "INSERT INTO edges(src_id,dst_name,dst_full,line,type) "
+                "SELECT src_id,dst_name,dst_full,line,'calls' FROM builtin_calls"
+            )
+            conn.execute("DELETE FROM builtin_calls")
             stats.dropped_builtins = self._drop_builtin_calls(conn)
 
             updates: list[tuple[int, str, int]] = []
+            reasons = []
             externals: list[tuple[int]] = []
             rows = conn.execute(
                 "SELECT e.id, e.src_id, e.dst_name, e.dst_full, e.receiver_type, e.binding_target, "
@@ -163,7 +171,8 @@ class _Resolver:
                 "e.line, n.file_id "
                 "FROM edges e JOIN nodes n ON n.id = e.src_id "
                 "WHERE e.type IN ('calls','inherits','decorates','implements',"
-                "'references','imports') ORDER BY n.file_id, e.id"
+                "'references','imports','jsx_render','passes_callback','passes_prop',"
+                "'context_provider','context_consumer') ORDER BY n.file_id, e.id"
             ).fetchall()
 
             for row in rows:
@@ -209,6 +218,44 @@ class _Resolver:
                         )
                         if inferred is not None:
                             target, confidence = inferred, "heuristic"
+                if (
+                    row["type"]
+                    in (
+                        "passes_prop",
+                        "passes_callback",
+                        "jsx_render",
+                        "context_provider",
+                        "context_consumer",
+                    )
+                    and confidence == "heuristic"
+                ):
+                    target, confidence = None, "exact"
+                reason = "unresolved"
+                if (
+                    row["type"] == "imports"
+                    and (source_file.id, row["dst_name"]) in self.ambiguous_aliases
+                ):
+                    reason, confidence = "ambiguous", "exact"
+                elif confidence == "external":
+                    reason = "external"
+                elif target is None:
+                    if len(self.by_name.get(row["dst_name"], [])) > 1:
+                        reason = "ambiguous"
+                elif row["binding_target"] is not None:
+                    reason = "callable_default"
+                elif row["receiver_type"]:
+                    reason = "type_binding"
+                elif confidence == "heuristic":
+                    reason = (
+                        "inferred_receiver" if row["dst_full"] != row["dst_name"] else "unique_name"
+                    )
+                elif row["type"] == "imports" or self.nodes[target].file_id != source_file.id:
+                    reason = "explicit_import"
+                elif self.nodes[target].type == "method":
+                    reason = "class_member"
+                else:
+                    reason = "local_declaration"
+                reasons.append((reason, source_file.id, row["id"]))
                 if target is None:
                     stats.unresolved += 1
                     if confidence == "external":
@@ -225,6 +272,7 @@ class _Resolver:
                 updates,
             )
             conn.executemany("UPDATE edges SET confidence = 'external' WHERE id = ?", externals)
+            conn.executemany("UPDATE edges SET evidence=?,evidence_file_id=? WHERE id=?", reasons)
         return stats
 
     def _drop_builtin_calls(self, conn) -> int:
@@ -240,11 +288,16 @@ class _Resolver:
         if not drop:
             return 0
         placeholders = ",".join("?" * len(drop))
-        cursor = conn.execute(
-            f"DELETE FROM edges WHERE type = 'calls' AND dst_name IN ({placeholders}) "
-            "AND binding_target IS NULL AND (dst_full IS NULL OR dst_full = dst_name)",
+        where = (
+            f"type = 'calls' AND dst_name IN ({placeholders}) "
+            "AND binding_target IS NULL AND (dst_full IS NULL OR dst_full = dst_name)"
+        )
+        conn.execute(
+            "INSERT INTO builtin_calls(src_id,dst_name,dst_full,line) "
+            f"SELECT src_id,dst_name,dst_full,line FROM edges WHERE {where}",
             drop,
         )
+        cursor = conn.execute(f"DELETE FROM edges WHERE {where}", drop)
         return cursor.rowcount or 0
 
     # ------------------------------------------------------------------ load
@@ -289,6 +342,9 @@ class _Resolver:
             else:
                 self.by_name.setdefault(node.name, []).append(node)
 
+        self.parents = {}
+        for owner, base in conn.execute("SELECT src_id,dst_name FROM edges WHERE type='inherits'"):
+            self.parents.setdefault(owner, []).append(base)
         self._index_python_modules()
         self._index_php_paths()
 
@@ -316,32 +372,38 @@ class _Resolver:
 
     def _load_tsconfig(self) -> None:
         """``compilerOptions.paths`` aliases, if the project has a tsconfig."""
-        for candidate in sorted(self.root.glob("**/tsconfig*.json")):
-            if "node_modules" in candidate.as_posix():
-                continue
+        snap = current.get()
+        configs = snap.aliases if snap else alias_sources(self.root, self.file_by_path)
+        for candidate, raw in configs.items():
             try:
-                raw = candidate.read_text(encoding="utf-8", errors="replace")
                 data = json.loads(_strip_json_comments(raw))
             except (OSError, ValueError):
                 continue
+            if not isinstance(data, dict):
+                continue
             options = data.get("compilerOptions") or {}
+            if not isinstance(options, dict):
+                continue
+            scope = candidate.parent.relative_to(self.root).as_posix()
+            aliases = self.ts_aliases.setdefault(scope, [])
             base_url = options.get("baseUrl") or "."
             paths = options.get("paths") or {}
-            if not isinstance(paths, dict):
+            if not isinstance(paths, dict) or not isinstance(base_url, str):
                 continue
             base_dir = (candidate.parent / base_url).resolve()
             try:
                 base_rel = base_dir.relative_to(self.root.resolve()).as_posix()
             except ValueError:
-                base_rel = ""
+                continue
             base_rel = "" if base_rel == "." else base_rel
             for pattern, targets in paths.items():
                 if not isinstance(targets, list):
                     continue
                 strings = [target for target in targets if isinstance(target, str)]
-                self.ts_aliases.append((pattern, base_rel, strings))
+                aliases.append((pattern, base_rel, strings))
         # Longest patterns win.
-        self.ts_aliases.sort(key=lambda item: len(item[0]), reverse=True)
+        for aliases in self.ts_aliases.values():
+            aliases.sort(key=lambda item: len(item[0]), reverse=True)
 
     # -------------------------------------------------------- edge resolution
 
@@ -374,17 +436,21 @@ class _Resolver:
 
         # 1. Same file.
         if receiver_type:
-            class_id = self._find_symbol(source, receiver_type, 0, set())
+            if receiver_type.startswith("sqlite3."):
+                return None, "external"
+            if "." in receiver_type:
+                class_id, external = self._via_import(
+                    source, receiver_type.split(".")[-1], receiver_type
+                )
+                if external:
+                    return None, "external"
+            else:
+                class_id = self._find_symbol(source, receiver_type, 0, set())
             owner = self.nodes.get(class_id) if class_id is not None else None
             if owner and owner.type == "class":
-                methods = [
-                    n
-                    for n in self.nodes_by_file[owner.file_id]
-                    if n.parent_id == owner.id and n.name == dst_name and n.type == "method"
-                ]
-                if len(methods) == 1:
-                    # An annotation supplies a static candidate. Runtime dispatch may override it.
-                    return methods[0].id, "heuristic"
+                method = self._method(owner, dst_name)
+                if method is not None:
+                    return method, "heuristic"
             return None, "exact"
 
         local = None if member else self._in_file(source.id, dst_name)
@@ -398,16 +464,33 @@ class _Resolver:
         if external:
             return None, "external"
 
+        if member:
+            # Require both the receiver attribute and the method to match.
+            # E.g. controller.journal.work() can refer to a local Journal.work.
+            chain = dst_full.split(".")
+            if len(chain) >= 3 and chain[-2].isidentifier():
+                possible = [
+                    node
+                    for node in self.by_name.get(dst_name, ())
+                    if node.file_id == source.id
+                    and node.type == "method"
+                    and node.parent_id
+                    and self.nodes[node.parent_id].name.casefold() == chain[-2].casefold()
+                ]
+                if len(possible) == 1:
+                    return possible[0].id, "heuristic"
+            return None, "exact"
+
         # 3. Globally unique name -- but only within the same language.  A
         # Python `db.add(...)` must never land on a TypeScript `add` just
         # because that name happens to be unique; a wrong edge is worse than a
         # missing one, because the agent cannot tell it is wrong.
         candidates = [
-            node for node in self.by_name.get(dst_name, []) if self._same_language(source, node)
+            node
+            for node in self.by_name.get(dst_name, [])
+            if self._same_language(source, node) and node.type not in {"method", "endpoint", "hook"}
         ]
         if len(candidates) == 1:
-            if member and candidates[0].id == src_id:
-                return None, "exact"
             # PHP has a single global namespace for functions and classes, so a
             # project-wide unique name is not a guess -- it is how the language
             # resolves the call at runtime.
@@ -432,6 +515,24 @@ class _Resolver:
         if target is None:
             return False
         return _family(source.language) == _family(target.language)
+
+    def _method(self, owner, name):
+        seen = set()
+        while owner and owner.id not in seen:
+            seen.add(owner.id)
+            methods = [
+                n
+                for n in self.nodes_by_file[owner.file_id]
+                if n.parent_id == owner.id and n.name == name and n.type == "method"
+            ]
+            if methods:
+                return methods[0].id if len(methods) == 1 else None
+            bases = self.parents.get(owner.id, [])
+            if len(bases) != 1:
+                return None
+            base = self._find_symbol(self.files[owner.file_id], bases[0], 0, set())
+            owner = self.nodes.get(base)
+        return None
 
     def _sibling_member(self, src_id: int, name: str) -> int | None:
         node = self.nodes.get(src_id)
@@ -506,6 +607,10 @@ class _Resolver:
             return None
         seen.add((file.id, name))
 
+        if name == "default":
+            for binding in file.imports:
+                if binding.is_reexport and binding.module == "." and binding.alias == "default":
+                    return self._find_symbol(file, binding.symbol, depth + 1, seen)
         direct = self._in_file(file.id, name)
         if direct is not None:
             return direct.id
@@ -600,14 +705,38 @@ class _Resolver:
             joined = _normalize(f"{source.dir}/{raw_module}" if source.dir else raw_module)
             return self._ts_file_at(joined)
 
-        for pattern, base_rel, targets in self.ts_aliases:
+        aliases = next(
+            (
+                self.ts_aliases[p.as_posix()]
+                for p in Path(source.path).parents
+                if p.as_posix() in self.ts_aliases
+            ),
+            [],
+        )
+        # Paths in a single array are ordered fallbacks. Equally specific
+        # mappings from sibling configs can conflict, so don't pick by filename.
+        matches = {}
+        rank = None
+        for pattern, base_rel, targets in aliases:
             mapped = _apply_alias(pattern, targets, raw_module)
+            if not mapped:
+                continue
+            priority = ("*" not in pattern, len(pattern.partition("*")[0]))
+            if rank is not None and priority < rank:
+                continue
+            if rank != priority:
+                rank = priority
+                matches.clear()
             for candidate in mapped:
                 joined = _normalize(f"{base_rel}/{candidate}" if base_rel else candidate)
                 found = self._ts_file_at(joined)
                 if found is not None:
-                    return found
-        return None  # bare specifier -> node_modules, deliberately unresolved
+                    matches[found.id] = found
+                    break
+        if len(matches) > 1:
+            self.ambiguous_aliases.add((source.id, raw_module))
+            return None
+        return next(iter(matches.values()), None)
 
     def _ts_file_at(self, target: str) -> _File | None:
         direct = self._lookup_path(target)

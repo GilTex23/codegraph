@@ -12,6 +12,7 @@ so a wrong guess is obvious and easy to correct by hand.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tomllib
@@ -43,11 +44,10 @@ MCP_JSON = ".mcp.json"
 CLAUDE_DIR = ".claude"
 CLAUDE_SETTINGS = "settings.local.json"
 
-# Every tool ``build_server`` registers. Codex prompts before each tool it does
-# not know, so the config it gets pre-approves the lot; a test keeps this list
-# in step with the server.
+# Only read-only tools are pre-approved. The client must handle approval for writes.
 SERVER_TOOLS = (
     "context",
+    "get_index_status",
     "search_symbol",
     "get_definition",
     "get_callers",
@@ -572,6 +572,30 @@ def _replace_codex_block(existing: str, block: str) -> str:
     return "".join(lines[:start]) + block + separator + tail
 
 
+def shared_executable() -> Path | None:
+    if sys.platform == "win32":
+        if not os.environ.get("LOCALAPPDATA"):
+            return None
+        home = Path(os.environ["LOCALAPPDATA"]) / "Codegraph"
+        expected = home / "venv/Scripts/codegraph.exe"
+    else:
+        home = Path.home() / ".local/share/codegraph"
+        expected = home / "venv/bin/codegraph"
+    try:
+        record = json.loads((home / "installation.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        isinstance(record, dict)
+        and record.get("owner") == "codegraph-installer-v1"
+        and record.get("command") == str(expected)
+        and expected.is_absolute()
+        and expected.is_file()
+    ):
+        return expected
+    return None
+
+
 def codegraph_executable() -> str:
     """Absolute path to this codegraph, for clients that do not share our PATH.
 
@@ -579,6 +603,9 @@ def codegraph_executable() -> str:
     virtualenv codegraph was installed into, so a bare ``codegraph`` would not
     be found. The console script sits next to the interpreter running us.
     """
+    shared = shared_executable()
+    if shared:
+        return str(shared)
     scripts = Path(sys.executable).parent
     for name in ("codegraph.exe", "codegraph"):
         candidate = scripts / name
@@ -617,7 +644,7 @@ def _toml_string(value: str) -> str:
 # ---------------------------------------------------------------------- report
 
 
-def render_report(result: InitResult) -> str:
+def render_report(result: InitResult, *, no_build: bool = True) -> str:
     """Human-readable summary of what init did and what it guessed."""
     detected = result.detected
     lines = [
@@ -640,10 +667,11 @@ def render_report(result: InitResult) -> str:
         lines.append(".gitignore already covers the generated files")
     lines.extend(f"note: {note}" for note in result.notes)
     lines.append("")
-    lines.append("next: codegraph build")
-    if any(client.name == "claude" for client in result.clients):
+    if no_build:
+        lines.append("next: codegraph build")
+    if result.clients:
         # A server is read once, at startup: a session already running keeps
         # the tool list it began with, and init looks like it did nothing.
-        lines.append("      then restart the agent -- MCP servers are read at startup")
+        lines.append("      restart the agent after setup to reload MCP servers")
     lines.append("      optional: codegraph instructions -- guidance for an AGENTS.md")
     return "\n".join(lines)

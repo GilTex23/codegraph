@@ -73,6 +73,12 @@ CREATE TABLE IF NOT EXISTS edges (
     confidence TEXT NOT NULL DEFAULT 'exact'
 );
 
+CREATE TABLE IF NOT EXISTS builtin_calls (
+    src_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    dst_name TEXT NOT NULL, dst_full TEXT, line INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_builtin_src ON builtin_calls(src_id);
+
 CREATE TABLE IF NOT EXISTS imports (
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -134,6 +140,7 @@ DROP TRIGGER IF EXISTS nodes_fts_ad;
 DROP TRIGGER IF EXISTS nodes_fts_au;
 DROP TABLE IF EXISTS nodes_fts;
 DROP TABLE IF EXISTS edges;
+DROP TABLE IF EXISTS builtin_calls;
 DROP TABLE IF EXISTS imports;
 DROP TABLE IF EXISTS nodes;
 DROP TABLE IF EXISTS files;
@@ -197,7 +204,7 @@ class Database:
 
     @classmethod
     def open_readonly(cls, path: Path) -> Database:
-        """Open an existing graph read-only, as every MCP tool does."""
+        """Open an existing graph read-only for queries and diagnostics."""
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(
@@ -292,13 +299,13 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        try:
+        # Individual passes can also participate in one atomic build.
+        if self.conn.in_transaction:
             yield self.conn
-        except Exception:
-            self.conn.rollback()
-            raise
-        else:
-            self.conn.commit()
+            return
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            yield self.conn
 
     # ------------------------------------------------------------------ meta
 

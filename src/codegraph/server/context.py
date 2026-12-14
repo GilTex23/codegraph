@@ -33,6 +33,10 @@ _FILLER = set(
 @dataclass
 class _Selection:
     target: str = ""
+    mode: str = ""
+    matches: int | None = None
+    relationships: int | None = None
+    truncated: bool = False
 
 
 # A tool can run in a worker with a copy of the request's context. The shared
@@ -56,14 +60,16 @@ def task_context(tools: GraphTools, task: str, max_tokens: int) -> str:
     task = task.strip()
     if not task:
         raise ValueError("task must contain a symbol, route, path or search terms")
-    target, evidence = _evidence(tools, task)
-    selection = _selection.get()
-    if selection is not None:
-        selection.target = target
-    return fit_lines(evidence, max_tokens)
+    selection = _selection.get() or _Selection()
+    target, evidence = _evidence(tools, task, selection)
+    selection.target = target
+    result = fit_lines(evidence, max_tokens)
+    selection.truncated = result != evidence or "... truncated" in result
+    return result
 
 
-def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
+def _evidence(tools: GraphTools, task: str, selection: _Selection) -> tuple[str, str]:
+    selection.mode = "endpoint"
     verb_route = _HTTP.search(task)
     if verb_route:
         route = f"{verb_route[1].upper()} {verb_route[2].rstrip('.,;')}"
@@ -79,6 +85,7 @@ def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
         if "/" in anchor or "\\" in anchor:
             path = anchor.replace("\\", "/").removeprefix("./")
             if tools._query("SELECT 1 FROM files WHERE path = ?", (path,)):
+                selection.mode = "file_outline"
                 return path, tools.get_file_outline(path)
             if path.startswith("/") and " " not in path:
                 return path, tools.trace_endpoint(path)
@@ -93,19 +100,25 @@ def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
             )
             if endpoints:
                 return anchor, "\n".join(tools.trace_endpoint(r[0]) for r in endpoints)
+        if matches:
+            selection.matches = len(matches)
         if len(matches) > 1:
+            selection.mode = "ambiguous"
             return anchor, tools._disambiguate(anchor, matches)
         if not matches:
             continue
         node = matches[0]
         if node.type == "module":
             if anchor in quoted or anchor == task:
+                selection.mode = "file_outline"
                 return node.path, tools.get_file_outline(node.path)
             continue
         _, warning = tools._checked_source(node.path, node.content_hash)
         if warning:
+            selection.mode = "stale"
             return anchor, warning
         if node.type == "hook":
+            selection.mode = "neighbors"
             return anchor, tools.get_neighbors(node.qualified_name)
         if node.type == "endpoint":
             return anchor, tools.trace_endpoint(node.qualified_name)
@@ -114,8 +127,18 @@ def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
         if node.type in ("class", "interface", "type_alias") and node.signature:
             header += "\n" + node.signature
         if _CALLEES.search(task):
+            selection.mode = "callees"
+            selection.relationships = tools._query(
+                "SELECT count(*) FROM edges WHERE src_id=? AND type='calls'", (node.id,)
+            )[0][0]
             return anchor, header + "\n" + tools.get_callees(node.qualified_name)
         if _IMPACT.search(task) or _RELATION.search(task):
+            selection.mode = "callers"
+            selection.relationships = tools._query(
+                "SELECT count(*) FROM edges WHERE dst_id=? AND resolved=1 "
+                "AND type IN ('calls','jsx_render')",
+                (node.id,),
+            )[0][0]
             callers = tools.get_callers(node.qualified_name).splitlines()
             confirmed = [s for s in callers if "[heuristic]" not in s]
             possible = [s for s in callers if "[heuristic]" in s]
@@ -132,6 +155,55 @@ def _evidence(tools: GraphTools, task: str) -> tuple[str, str]:
         )
         if routes:
             return anchor, "\n".join(tools.trace_endpoint(r[0]) for r in routes)
+        selection.mode = "declaration"
+        if (
+            re.search(r"(^|/)(tests?/|test_[^/]+$)", node.path)
+            and not re.search(r"\b(test\w*|fixture\w*|тест\w*|фикстур\w*)\b", task, re.I)
+            and "::" not in anchor
+        ):
+            alternatives = tools._query(
+                "SELECT n.qualified_name,n.line_start FROM nodes n JOIN files f ON f.id=n.file_id "
+                "WHERE instr(lower(n.name),lower(?))>0 AND f.path NOT LIKE 'tests/%' "
+                "AND f.path NOT LIKE '%/tests/%' AND n.type!='module' "
+                "ORDER BY length(n.name),n.qualified_name LIMIT 3",
+                (anchor,),
+            )
+            if alternatives:
+                selection.mode = "ambiguous"
+                selection.matches = 1 + len(alternatives)
+                related = [f"{r[0]}:{r[1]}" for r in alternatives]
+                return anchor, "\n".join(["Related declarations", *related, "Test match", header])
+        if re.search(
+            r"\b(how|explain|understand|describe|как|объясни|опиши|разбер\w*)\b", task, re.I
+        ):
+            selection.mode = "overview"
+            lines = [header]
+            if node.signature and node.signature not in header:
+                lines.append(node.signature)
+            selection.relationships = 0
+            for incoming, op in ((True, "callers"), (False, "callees")):
+                key = "dst_id" if incoming else "src_id"
+                other = "src_id" if incoming else "dst_id"
+                edges = tools._query(
+                    f"SELECT n.qualified_name, e.confidence,count(*) OVER() FROM edges e "
+                    f"JOIN nodes n ON n.id=e.{other} WHERE e.{key}=? "
+                    "AND e.type IN ('calls','jsx_render') "
+                    "ORDER BY (e.confidence='heuristic'),e.line,n.qualified_name LIMIT 3",
+                    (node.id,),
+                )
+                total = edges[0][2] if edges else 0
+                selection.relationships += total
+                if total:
+                    lines.append(f"{total} linked {op}")
+                    lines.extend(
+                        r[0] + (" [heuristic]" if r[1] == "heuristic" else "") for r in edges
+                    )
+                    if total > len(edges):
+                        lines.append(f"More: get_{op}({node.qualified_name!r})")
+            return anchor, "\n".join(lines)
         return anchor, header
 
-    return "", tools.search_symbol(" ".join(words) or task, match_any=True)
+    selection.mode = "search"
+    result = tools.search_symbol(" ".join(words) or task, match_any=True)
+    selection.matches = 0 if result.startswith("no symbol matches") else len(result.splitlines())
+    return "", result
