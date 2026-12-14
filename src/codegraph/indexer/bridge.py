@@ -629,10 +629,11 @@ def _frontend_requests(db: Database, config: Config):
     if api_dir == ".":
         api_dir = ""
     wrapper_dir = api_dir
-    if PurePosixPath(api_dir).suffix in (".ts", ".tsx"):
+    if PurePosixPath(api_dir).suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
         wrapper_dir = api_dir.rpartition("/")[0]
     rows = db.conn.execute(
-        "SELECT id, path, language FROM files WHERE language IN ('typescript', 'tsx')"
+        "SELECT id, path, language FROM files "
+        "WHERE language IN ('typescript','tsx','javascript','jsx')"
     ).fetchall()
 
     # Bind automatic wrappers to resolved calls, including renamed imports.

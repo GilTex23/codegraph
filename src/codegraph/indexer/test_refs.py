@@ -22,7 +22,7 @@ def index_test_references(db: Database, config: Config, python: PythonEvidence |
     if python is None:
         # A frontend-only build preserved every Python test edge.
         test_files.intersection_update(
-            f["id"] for f in files if f["language"] in ("typescript", "tsx")
+            f["id"] for f in files if f["language"] in {"typescript", "tsx", "javascript", "jsx"}
         )
     if not test_files:
         return
@@ -65,7 +65,12 @@ def index_test_references(db: Database, config: Config, python: PythonEvidence |
 
     for file in files:
         file_id = file["id"]
-        if file_id not in test_files or file["language"] not in {"typescript", "tsx"}:
+        if file_id not in test_files or file["language"] not in {
+            "typescript",
+            "tsx",
+            "javascript",
+            "jsx",
+        }:
             continue
         try:
             source = read_source(config.root / file["path"])

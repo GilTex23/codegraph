@@ -321,5 +321,6 @@ def is_test_path(path: str) -> bool:
     return (
         any(part in {"test", "tests", "e2e", "__tests__"} for part in parts[:-1])
         or stem.startswith("test_")
-        or stem.endswith(("_test.py", ".test.ts", ".spec.ts"))
+        or stem.endswith("_test.py")
+        or stem.rsplit(".", 1)[0].endswith((".test", ".spec"))
     )

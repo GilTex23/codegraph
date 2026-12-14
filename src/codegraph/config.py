@@ -30,7 +30,7 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
     "**/vendor/**",
 )
 
-KNOWN_LANGUAGES = ("python", "typescript", "php", "deployment")
+KNOWN_LANGUAGES = ("python", "typescript", "javascript", "php", "deployment")
 KNOWN_FRAMEWORKS = ("fastapi", "wordpress")
 FRONTEND_WRAPPER_KINDS = ("get", "path-options", "request-object")
 

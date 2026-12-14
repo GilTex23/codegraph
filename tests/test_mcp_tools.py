@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "get_domain_slice",
     "trace_endpoint",
     "trace_operation",
+    "trace_field",
 }
 
 

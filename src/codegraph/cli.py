@@ -91,6 +91,13 @@ def build_parser() -> argparse.ArgumentParser:
     context.add_argument("--max-tokens", type=int, default=1200)
     context.add_argument("--config", type=Path, help="path to .codegraph.toml")
 
+    field = subparsers.add_parser(
+        "trace-field", help="trace a SQLAlchemy model field or table column"
+    )
+    field.add_argument("name")
+    field.add_argument("--max-tokens", type=int, default=1200)
+    field.add_argument("--config", type=Path, help="path to .codegraph.toml")
+
     operation = subparsers.add_parser("trace-operation", help="trace a queued RPC operation")
     operation.add_argument("name")
     operation.add_argument("--config", type=Path, help="path to .codegraph.toml")
@@ -159,12 +166,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 import webbrowser
 
                 webbrowser.open(page.as_uri())
-        if args.command in {"context", "trace-operation"}:
+        if args.command in {"context", "trace-operation", "trace-field"}:
             from .server.tools import GraphTools
 
             tools = GraphTools(config)
             try:
-                if args.command == "trace-operation":
+                if args.command == "trace-field":
+                    print(tools.trace_field(args.name, args.max_tokens))
+                elif args.command == "trace-operation":
                     print(tools.trace_operation(args.name))
                 else:
                     print(tools.context(args.task, args.max_tokens))

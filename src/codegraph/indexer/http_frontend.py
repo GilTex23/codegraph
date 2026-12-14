@@ -114,7 +114,7 @@ def find_api_calls(
     inferred_calls: set | None = None,
 ) -> list[tuple[str | None, str, int]]:
     """``client.get('/tasks')`` / ``fetch(`/tasks/${id}`)`` -> (METHOD, path, line)."""
-    kind = "tsx" if language == "tsx" else "typescript"
+    kind = "tsx" if language in ("tsx", "jsx", "javascript") else "typescript"
     tree, data = typescript_tree(file_path, source, kind)
 
     found: list[tuple[str | None, str, int]] = []

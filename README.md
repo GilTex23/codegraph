@@ -9,7 +9,7 @@ text search is often cheaper for a known literal or a single declaration.
 
 Fully offline and deterministic: no LLMs, no embeddings, no vector store, no
 network calls, no graph database. Python's `ast` for Python, `tree-sitter` for
-TypeScript and PHP, `sqlite3` for storage.
+TypeScript, JavaScript and PHP, `sqlite3` for storage.
 
 ## Install
 
@@ -73,6 +73,7 @@ codegraph build           # refresh the graph after edits
 codegraph stats --quality # inspect calls, JSX, imports and HTTP coverage
 codegraph usage           # inspect MCP requests and context selections
 codegraph query Task
+codegraph trace-field ProductionOrder.status --max-tokens 1200
 codegraph context "Who calls TaskService.list_tasks?" --max-tokens 300
 codegraph instructions    # preview the optional agent instructions
 codegraph serve           # MCP server on stdio
@@ -86,8 +87,8 @@ Builds reuse unchanged files by hash. With unchanged inputs and static
 analysis, a repeat build also skips resolution, bridges and enrichment.
 For body edits that preserve declarations, imports and inheritance, the
 resolver checks outgoing links in edited files and incoming links to their
-replaced nodes. TypeScript-only edits can keep backend routes and data
-relationships. Python-only edits can reuse client request locations while
+replaced nodes. TypeScript and JavaScript edits confined to the frontend
+can keep backend routes and data relationships. Python-only edits can reuse client request locations while
 matching them against the new backend routes.
 
 Adding or removing files, changing bindings or settings, editing a file with
@@ -96,6 +97,34 @@ and batches larger than 128 edited files also use that path. Unchanged files
 still retain their parsed declarations. Use `codegraph build --verbose` for
 phase timings and the number of static edges checked. Use `--full` to parse
 all files again and rebuild the graph from scratch.
+
+## Trace a database field
+
+After updating Codegraph, run `codegraph build` in the project and restart
+its MCP connection. A read-only MCP request to `trace_field("ProductionOrder.status")`
+or a question such as `codegraph context "Кто меняет ProductionOrder.status?"`
+can follow a mapped SQLAlchemy column. The CLI accepts the model attribute
+or the database name, including a renamed column.
+
+```bash
+codegraph trace-field ProductionOrder.status
+codegraph trace-field production_orders.status --max-tokens 2400
+```
+
+The result separates writes, filters, reads and explicit Pydantic field mappings.
+It shows possible routes through services, handlers, declared response types,
+HTTP clients, React components and test references. A response type alone
+does not establish that the handler serializes this field. A constructor
+sets an in-memory value. Neither a constructor nor `commit()` by itself
+proves a database change.
+
+The trace follows resolved links up to four levels on each side of HTTP,
+with a frontier of 120 nodes. It skips global guesses based solely on a name.
+Increasing the token budget can show more examples per group, up to the
+configured result limit. Counts describe indexed evidence within this search.
+Multiple matches produce qualified names for a narrower query. Missing
+links can reflect dynamic code, unsupported patterns or an incomplete index.
+Verify inferred paths in source and check freshness with `codegraph doctor`.
 
 ## Agent usage
 
@@ -108,8 +137,11 @@ comes from MCP. An error counts a failed MCP request. An empty search result
 is a successful call.
 
 Each `context` request counts once, even if it runs several graph queries.
-Reports break down its selected lookup modes and show result flags, repeated
-targets within sessions, serving versions, median and p95 latency. JSON also
+Reports show lookup modes, declaration-only responses, ambiguity, empty
+results, truncation, stale indexes, repeated targets within sessions, serving
+versions, median and p95 latency. Match and relationship totals include the
+number of calls that provided each metric. For a field, relationships count
+direct access and serialization evidence before display limits. JSON also
 includes per-call details when available. Older entries retain their original
 counts and show unknown versions and modes.
 
@@ -141,7 +173,7 @@ db_path = ".codegraph/graph.db"
 
 [index]
 include = ["backend/", "frontend/src/"]
-languages = ["python", "typescript"]
+languages = ["python", "typescript", "javascript"]
 exclude = [
     "**/node_modules/**", "**/.venv/**", "**/venv/**",
     "**/__pycache__/**", "**/dist/**", "**/build/**",
@@ -166,8 +198,14 @@ In a Git working tree, both `init` and `build` inspect tracked files and
 untracked files Git does not ignore. The `include`, `languages`, and `exclude`
 filters still apply. Without Git, those filters apply to the filesystem walk.
 
+For existing projects with an explicit language list, add `"javascript"` to
+`[index].languages` to include `.js`, `.jsx`, `.mjs` and `.cjs`. The installer
+includes the shared Tree-sitter grammar in the `typescript` extra. JavaScript
+uses the TSX parser and ES module resolution. Dynamic CommonJS exports can
+remain unresolved.
+
 `frontend_api_dir` can also name a single file such as `frontend/src/api.ts`.
-FastAPI route indexing also works without a frontend. For TypeScript, Codegraph
+FastAPI route indexing also works without a frontend. For TypeScript and JavaScript, Codegraph
 detects simple `fetch` wrappers and follows resolved imports, path and
 options arguments, request objects and some React bindings. These include
 `useCallback`, a single local context provider, callback parameters, refs,
@@ -421,6 +459,7 @@ session, and everything in it competes for the same context as the work.
 | `get_change_impact(base=None)` | what you are editing and what it breaks |
 | `get_imports(path)` | to map module boundaries and blast radius |
 | `get_neighbors(name, depth=1)` | to get context around an unfamiliar symbol |
+| `trace_field(name, max_tokens=1200)` | find where an ORM attribute or database column is used across layers |
 | `trace_endpoint(path_or_name)` | to follow one HTTP route end to end |
 | `trace_operation(name)` | follow a queued RPC operation and its receipt |
 | `get_index_status()` | check freshness and parse problems without changing the graph |
@@ -449,7 +488,7 @@ an error.
 annotated signatures, module-level `UPPER_CASE` constants, docstrings;
 `calls`, `imports`, `inherits` and `decorates` edges.
 
-**TypeScript / TSX** (`tree-sitter`): functions (declarations, named arrow
+**TypeScript / TSX and JavaScript / JSX** (`tree-sitter`): functions (declarations, named arrow
 functions and function expressions), classes and methods, interfaces, type
 aliases, enums, module-level constants, JSDoc; `export`-awareness; functions
 returning JSX are typed `component`. Same edge kinds, plus `implements`.
@@ -483,7 +522,12 @@ additional analysis. Set `python_interpreter` under `[index]` to select the
 project interpreter explicitly. Otherwise Codegraph checks `.venv` and `venv`.
 
 The resolver also tracks simple constructor bindings, typed receivers and
-inherited methods. JSX rendering and callback passing have distinct edges.
+inherited methods. A TypeScript interface can point to a single explicit
+implementation with heuristic confidence. JSX rendering and callback passing
+have distinct edges. Literal React Router paths include nested prefixes.
+Imported `lazyX` wrappers around a single literal dynamic import can point
+to a default export with heuristic confidence. React Query callbacks passed
+as `queryFn` or `mutationFn` are recorded separately from calls.
 Simple fetch wrappers can link UI requests to FastAPI routes. SQLAlchemy
 model and column references provide evidence for reads and writes where
 static analysis identifies the model. Check inferred links at their source.
@@ -504,9 +548,9 @@ Three rules keep the graph honest rather than merely full:
   first.
 - A name imported from a module outside the indexed tree (`useState` from
   `react`, `Depends` from `fastapi`) is recorded with `confidence = 'external'`.
-  That is a third-party symbol, not a hole in the graph, and `codegraph stats`
-  reports the two separately — otherwise the coverage figure looks broken when
-  it isn't.
+  `codegraph stats --quality` distinguishes recognized Python standard-library
+  and `node:` calls from other external calls. It also reports linked JSX
+  references, React Router paths and ORM columns with field evidence.
 - The unique-name heuristic never crosses the Python/TypeScript boundary. A
   Python `db.add(...)` resolving to a TypeScript `add()` is worse than no edge
   at all, because nothing downstream can tell it is wrong.
@@ -604,22 +648,29 @@ Each project specifies a Git root, a pinned revision, source pathspecs in
 answer fragments. Keep the manifest and results outside your source snapshots.
 
 ```bash
-python benchmarks/agent_eval.py cases.json results --cbm /path/to/codebase-memory-mcp --model MODEL --prepare-only
-python benchmarks/retrieval_eval.py local-cases.json results --cbm /path/to/codebase-memory-mcp
+python benchmarks/agent_eval.py cases.json results --prepare-only
+python benchmarks/retrieval_eval.py cases.json results --max-tokens 1200
 ```
 
-Preparation copies committed Python, TypeScript and PHP source into a dedicated
-output directory and builds both indexes locally. For the offline diagnostic,
-add an `anchor` and an `intent` (`callers` or `search`) to each case. It counts the
-text from one lookup per tool and records which expected fragments appear.
-Inspect the evidence for false positives before interpreting completeness.
+Preparation copies committed Python, TypeScript, JavaScript and PHP source
+into a dedicated directory and builds a local index. Set `frontend_api_dir`
+and `frontend_base_path` on the project when needed. For the offline
+diagnostic add an `anchor` and an `intent` (`callers` or `search`) per case.
+One lookup per tool compares ripgrep with Codegraph. Add `--cbm PATH` to
+both commands for a third comparison with Codebase Memory MCP.
 
-Removing `--prepare-only` from the first command starts fresh read-only Codex
+Optional `forbidden` fragments flag known false matches. Labelled precision
+counts required hits divided by all required and forbidden hits, when
+negative labels and hits exist. It says nothing about unlabelled text.
+An optional `language` groups cases for reporting. Inspect the returned
+evidence before drawing conclusions about accuracy.
+
+Replacing `--prepare-only` with `--model MODEL` starts fresh read-only Codex
 sessions using the specified model and account. Source fragments read by the
-agent are sent to its provider. Each question runs with ripgrep, CodeGraph plus
-ripgrep, and Codebase Memory MCP plus ripgrep. The JSONL records the final
-answer, matching fragments, actual usage including cached input, calls and
-elapsed seconds. Completed trials are skipped on restart.
+agent are sent to its provider. The JSONL includes answers, fragment checks,
+token usage, commands after the first graph call, call counts and elapsed
+seconds. Total tokens sum input and output and include cached input once.
+Completed trials are skipped on restart.
 
 ## Development
 

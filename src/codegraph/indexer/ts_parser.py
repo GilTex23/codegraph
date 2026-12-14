@@ -125,7 +125,7 @@ def parse_tree(kind: str, data: bytes) -> tuple[Tree, bytes]:
 
 def parse_typescript(rel_path: str, source: str, language: str = "typescript") -> ParseResult:
     """Parse one .ts/.tsx file into nodes, edges and import records."""
-    kind = "tsx" if language == "tsx" else "typescript"
+    kind = "tsx" if language in ("tsx", "jsx", "javascript") else "typescript"
     builder = NodeBuilder()
     builder.result.language = language
 
@@ -222,7 +222,27 @@ class _Extractor:
         self.module_local = module.local_id
 
         self._structure(root, parent=None, scope="", exported=False)
+        self.router_tags = {
+            imp.local_name
+            for imp in self.b.result.imports
+            if imp.module in ("react-router-dom", "react-router") and imp.symbol == "Route"
+        }
+        self.query_hooks = {
+            imp.local_name: "mutationFn" if imp.symbol == "useMutation" else "queryFn"
+            for imp in self.b.result.imports
+            if imp.module in ("@tanstack/react-query", "react-query")
+            and imp.symbol in ("useQuery", "useMutation", "useInfiniteQuery")
+        }
+        self.lazy_wrappers = {
+            imp.local_name
+            for imp in self.b.result.imports
+            if imp.local_name and re.match(r"lazy[A-Z]", imp.symbol or "")
+        }
+        self.lazy_modules = {}
         self._calls(root, owner=module.local_id)
+        for edge in self.b.result.edges:
+            if edge.type == "jsx_render" and edge.binding_target is None:
+                edge.binding_target = self.lazy_modules.get(edge.dst_full)
         self._apply_local_exports()
         self._count_errors(root)
 
@@ -640,6 +660,46 @@ class _Extractor:
                     self._record_call(child, child_owner, "constructor")
                 stack.append((child, child_owner))
 
+    def _route(self, tag):
+        """Read a literal React Router element path, including nested route prefixes."""
+        if not self.router_tags:
+            return None
+        current = tag.parent
+        parts = []
+        while current:
+            if current.type == "jsx_attribute":
+                if not current.named_children or self._text(current.named_children[0]) != "element":
+                    return None
+                current = current.parent
+            elif current.type == "jsx_element":
+                current = current.child_by_field_name("open_tag")
+                if not current:
+                    return None
+            if current.type in ("jsx_opening_element", "jsx_self_closing_element"):
+                tag_name = self._text(current.child_by_field_name("name"))
+                if tag_name in self.router_tags:
+                    if self._parameter(current, tag_name):
+                        return None
+                    if any(c.type == "jsx_expression" for c in current.named_children):
+                        return None
+                    for attr in current.named_children:
+                        if attr.type != "jsx_attribute" or not attr.named_children:
+                            continue
+                        fields = attr.named_children
+                        if self._text(fields[0]) == "path":
+                            if len(fields) != 2 or fields[1].type != "string":
+                                return None
+                            path = self._string_value(fields[1])
+                            parts.append(path.strip("/"))
+                            if path.startswith("/"):
+                                return "route /" + "/".join(p for p in reversed(parts) if p)
+                if current.type == "jsx_opening_element":
+                    current = current.parent
+            current = current.parent if current else None
+        if parts:
+            return "route /" + "/".join(p for p in reversed(parts) if p)
+        return None
+
     def _jsx(self, tag, owner):
         name = tag.child_by_field_name("name")
         if not name:
@@ -654,6 +714,7 @@ class _Extractor:
         self.b.add_edge(
             src_local=owner,
             type=kind,
+            condition=self._route(tag) if kind == "jsx_render" else None,
             dst_name=short,
             dst_full=full,
             line=tag.start_point[0] + 1,
@@ -674,6 +735,7 @@ class _Extractor:
             self.b.add_edge(
                 src_local=owner,
                 type=kind,
+                condition=f"{full}.{prop}",
                 dst_name=target,
                 dst_full=target,
                 line=value.start_point[0] + 1,
@@ -707,16 +769,55 @@ class _Extractor:
             return self._text(expr.child_by_field_name("constructor"))
         return None
 
+    def _lazy_wrapper(self, call, module):
+        """Recognize top-level const Page = lazyX(key, () => import('./Page'))."""
+        arrow = call.parent
+        if arrow.type != "arrow_function" or arrow.child_by_field_name("body") != call:
+            return
+        args = arrow.parent
+        if (
+            args.type != "arguments"
+            or sum(c.type == "arrow_function" for c in args.named_children) != 1
+        ):
+            return
+        wrapper = args.parent
+        if self._text(wrapper.child_by_field_name("function")) not in self.lazy_wrappers:
+            return
+        decl = wrapper.parent
+        if decl.type != "variable_declarator" or decl.parent.parent.type != "program":
+            return
+        name = self._text(decl.child_by_field_name("name"))
+        self.lazy_modules[name] = module
+
     def _record_call(self, call: Node, owner: int, field: str) -> None:
         target = call.child_by_field_name(field)
         if target is None:
             return
+        if self._text(target) in self.query_hooks and not self._parameter(call, self._text(target)):
+            args = call.child_by_field_name("arguments")
+            if args and args.named_children:
+                from .http_frontend import _object_field
+
+                field_name = self.query_hooks[self._text(target)]
+                value = _object_field(args.named_children[0], field_name, self.data)
+                if value and value.type in ("identifier", "shorthand_property_identifier"):
+                    name = self._text(value)
+                    self.b.add_edge(
+                        src_local=owner,
+                        type="passes_callback",
+                        dst_name=name,
+                        dst_full=name,
+                        condition=f"React Query {field_name}",
+                        binding_target="" if self._parameter(call, name) else None,
+                        line=value.start_point[0] + 1,
+                    )
         if target.type == "import":
             args = call.child_by_field_name("arguments")
             if args and args.named_child_count == 1 and args.named_children[0].type == "string":
                 module = self._string_value(args.named_children[0])
                 line = call.start_point[0] + 1
                 self.b.add_edge(src_local=owner, type="imports", dst_name=module, line=line)
+                self._lazy_wrapper(call, module)
                 outer = call.parent
                 while outer and outer.type in ("arrow_function", "arguments", "call_expression"):
                     if outer.type == "call_expression" and self._text(

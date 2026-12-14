@@ -57,7 +57,9 @@ def typescript_tree(path: str | None, source: str, language: str):
     snap = current.get()
     if path and snap and path in snap.ts_trees:
         return snap.ts_trees[path]
-    result = parse_tree(language, source.encode("utf-8"))
+    result = parse_tree(
+        "tsx" if language in {"javascript", "jsx"} else language, source.encode("utf-8")
+    )
     if path and snap and snap.ts_budget >= len(result[1]):
         snap.ts_trees[path] = result
         snap.ts_budget -= len(result[1])
@@ -99,7 +101,7 @@ def require(extra):
 
 def inputs(config, files):
     languages = {f.language for f in files}
-    ts = [f.path for f in files if f.language in ("typescript", "tsx")]
+    ts = [f.path for f in files if f.language in ("typescript", "tsx", "javascript", "jsx")]
     aliases = alias_sources(config.root, ts)
     if ts:
         require("typescript")

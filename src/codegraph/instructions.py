@@ -38,6 +38,7 @@ COST_MIN_BYTES = 12_000
 _ROWS: tuple[tuple[str, str], ...] = (
     ("trace a task from a symbol, route or file", 'context("task", max_tokens=1200)'),
     ("bearings in an unfamiliar area", "get_project_overview()"),
+    ("SQLAlchemy field, API consumers and tests", 'trace_field("Order.status")'),
     ("every layer touching one entity", 'get_domain_slice("orders")'),
     ("find a symbol by name or docstring", 'search_symbol("...")'),
     ("one declaration, with source if short", 'get_definition("name")'),

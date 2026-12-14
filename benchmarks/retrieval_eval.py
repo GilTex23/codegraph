@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from agent_eval import cbm_env
+from agent_eval import MODES, cbm_env, score
 from puretiktoken import get_encoding
 
 from codegraph.config import load_config
@@ -72,20 +72,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("snapshots", type=Path)
-    parser.add_argument("--cbm", type=Path, required=True)
+    parser.add_argument("--cbm", type=Path)
     parser.add_argument("--max-tokens", type=int, default=1200)
     args = parser.parse_args()
     projects = json.loads(args.manifest.read_text(encoding="utf-8"))
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
+    modes = MODES if args.cbm else MODES[:2]
     results = []
     for name, spec in projects.items():
         directory = args.snapshots.resolve() / name
         snapshot = json.loads((directory / "snapshot.json").read_text(encoding="utf-8"))
-        project = snapshot["cbm_project"]
+        project = snapshot.get("cbm_project")
+        if args.cbm and not project:
+            parser.error("prepare the snapshot with --cbm before comparing that index")
         graph = GraphTools(load_config(directory / "graph.toml"))
         try:
             for case in spec["cases"]:
                 anchor = case["anchor"]
-                for mode in ("rg", "codegraph", "cbm"):
+                for mode in modes:
                     start = time.perf_counter()
                     if mode == "rg":
                         raw = rg_evidence(directory / "source", anchor)
@@ -107,16 +112,17 @@ def main():
                     if len(ids) > args.max_tokens:
                         evidence = encoding.decode(ids[: args.max_tokens - 1]) + "…"
                     evidence = fit_lines(evidence, args.max_tokens)
-                    normalized = evidence.replace("\\", "/").casefold()
-                    missing = [s for s in case["required"] if s.casefold() not in normalized]
+
                     results.append(
                         dict(
                             project=name,
                             case=case["id"],
                             mode=mode,
-                            missing=missing,
-                            evidence_recall=1 - len(missing) / max(len(case["required"]), 1),
-                            truncated=evidence != raw or evidence.endswith("…"),
+                            **score(case, evidence),
+                            language=case.get("language"),
+                            truncated=evidence != raw
+                            or evidence.endswith("…")
+                            or "... truncated" in evidence,
                             tokens=token_count(evidence),
                             evidence=evidence,
                             seconds=round(time.perf_counter() - start, 3),
@@ -126,12 +132,27 @@ def main():
             graph.close()
     path = args.snapshots / "retrieval.json"
     path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-    for mode in ("rg", "codegraph", "cbm"):
+    for mode in modes:
         rows = [r for r in results if r["mode"] == mode]
+        for language in sorted({r["language"] for r in rows if r["language"]}):
+            group = [r for r in rows if r["language"] == language]
+            precision = [
+                r["labelled_precision"] for r in group if r["labelled_precision"] is not None
+            ]
+            print(
+                mode,
+                language,
+                "cases",
+                len(group),
+                "mean labelled precision",
+                round(statistics.mean(precision), 3) if precision else "n/a",
+                "mean recall",
+                round(statistics.mean(r["evidence_recall"] for r in group), 3),
+            )
         print(
             mode,
             "complete",
-            sum(not r["missing"] for r in rows),
+            sum(r["passed"] for r in rows),
             "/",
             len(rows),
             "mean evidence recall",

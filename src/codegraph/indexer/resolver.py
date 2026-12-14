@@ -23,6 +23,7 @@ from __future__ import annotations
 import builtins
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -157,6 +158,17 @@ class _Resolver:
     def run(self, semantics: PythonSemantics | None, edited: list[int] | None) -> ResolveStats:
         self._load()
         self._load_tsconfig()
+        self.implementations = {}
+        for owner, name in self.db.conn.execute(
+            "SELECT src_id,dst_name FROM edges WHERE type='implements'"
+        ):
+            declaration = self.nodes.get(owner)
+            if not declaration:
+                continue
+            source = self.files[declaration.file_id]
+            interface = self._find_symbol(source, name, 0, set())
+            if interface is not None:
+                self.implementations.setdefault(interface, set()).add(owner)
         stats = ResolveStats()
 
         with self.db.transaction() as conn:
@@ -207,6 +219,10 @@ class _Resolver:
                         if target is None and not row["dst_name"].startswith(".")
                         else "exact"
                     )
+                elif row["type"] == "jsx_render" and row["binding_target"]:
+                    module = self._resolve_module(source_file, row["binding_target"])
+                    target = self._find_symbol(module, "default", 0, set()) if module else None
+                    confidence = "heuristic" if target is not None else "exact"
                 elif row["binding_target"] is not None:
                     target = self._resolve_callable_default(source_file, row["binding_target"])
                     confidence = "heuristic" if target is not None else "exact"
@@ -245,6 +261,7 @@ class _Resolver:
                         "context_consumer",
                     )
                     and confidence == "heuristic"
+                    and not row["binding_target"]
                 ):
                     target, confidence = None, "exact"
                 reason = "unresolved"
@@ -254,12 +271,12 @@ class _Resolver:
                 ):
                     reason, confidence = "ambiguous", "exact"
                 elif confidence == "external":
-                    reason = "external"
+                    reason = "stdlib" if _stdlib_call(source_file, row) else "external"
                 elif target is None:
                     if len(self.by_name.get(row["dst_name"], [])) > 1:
                         reason = "ambiguous"
                 elif row["binding_target"] is not None:
-                    reason = "callable_default"
+                    reason = "lazy_wrapper" if row["type"] == "jsx_render" else "callable_default"
                 elif row["receiver_type"]:
                     reason = "type_binding"
                 elif confidence == "heuristic":
@@ -466,13 +483,18 @@ class _Resolver:
             else:
                 class_id = self._find_symbol(source, receiver_type, 0, set())
             owner = self.nodes.get(class_id) if class_id is not None else None
+            if owner and owner.type == "interface":
+                implementations = self.implementations.get(owner.id, set())
+                if len(implementations) != 1:
+                    return None, "exact"
+                owner = self.nodes[next(iter(implementations))]
             if owner and owner.type == "class":
                 method = self._method(owner, dst_name)
                 if method is not None:
                     return method, "heuristic"
             return None, "exact"
 
-        local = None if member else self._in_file(source.id, dst_name)
+        local = None if member else self._lexical(source.id, src_id, dst_name)
         if local is not None:
             return local.id, "exact"
 
@@ -507,7 +529,9 @@ class _Resolver:
         candidates = [
             node
             for node in self.by_name.get(dst_name, [])
-            if self._same_language(source, node) and node.type not in {"method", "endpoint", "hook"}
+            if self._same_language(source, node)
+            and node.type not in {"method", "endpoint", "hook"}
+            and (node.parent_id is None or self.nodes.get(node.parent_id, _NULL).type == "module")
         ]
         if len(candidates) == 1:
             # PHP has a single global namespace for functions and classes, so a
@@ -564,6 +588,21 @@ class _Resolver:
                 return None
             node = parent
         return None
+
+    def _lexical(self, file_id, src_id, name):
+        """A nested declaration is visible only from its enclosing lexical scope."""
+        scope = self.nodes.get(src_id)
+        while scope:
+            if scope.type in ("function", "method", "component", "hook"):
+                matches = [
+                    node
+                    for node in self.by_name.get(name, ())
+                    if node.parent_id == scope.id and node.type != "method"
+                ]
+                if matches:
+                    return matches[0] if len(matches) == 1 else None
+            scope = self.nodes.get(scope.parent_id)
+        return self._in_file(file_id, name)
 
     def _in_file(self, file_id: int, name: str) -> _Node | None:
         matches = [
@@ -806,7 +845,30 @@ def python_module_keys(path: str) -> list[str]:
 
 def _family(language: str) -> str:
     """Languages never resolve into one another; tsx counts as TypeScript."""
-    return "typescript" if language == "tsx" else language
+    return "typescript" if language in ("tsx", "javascript", "jsx") else language
+
+
+def _stdlib_call(source, row):
+    """Classify only external calls with an explicit standard-library origin."""
+    if row["type"] != "calls":
+        return False
+    if source.language == "python" and (row["receiver_type"] or "").startswith("sqlite3."):
+        return True
+    head = (row["receiver_type"] or row["dst_full"] or row["dst_name"]).split(".")[0]
+    modules = {
+        _raw_module(i) for i in source.imports if (i.local_name or i.module.split(".")[0]) == head
+    }
+    if len(modules) != 1:
+        return False
+    module = modules.pop()
+    if source.language == "python":
+        return module.partition(".")[0] in sys.stdlib_module_names
+    return module.startswith("node:") and source.language in (
+        "javascript",
+        "jsx",
+        "typescript",
+        "tsx",
+    )
 
 
 def _raw_module(imp: _Import) -> str:

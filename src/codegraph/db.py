@@ -404,8 +404,8 @@ class Database:
 
         self.conn.executemany(
             "INSERT INTO edges(src_id, dst_id, dst_name, dst_full, type, line, "
-            "receiver_type, binding_target, resolved, confidence) "
-            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 0, 'exact')",
+            "receiver_type, binding_target, condition, resolved, confidence) "
+            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 'exact')",
             [
                 (
                     id_map[edge.src_local],
@@ -415,6 +415,7 @@ class Database:
                     edge.line,
                     edge.receiver_type,
                     edge.binding_target,
+                    edge.condition,
                 )
                 for edge in result.edges
                 if edge.src_local in id_map

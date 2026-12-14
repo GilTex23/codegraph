@@ -109,7 +109,9 @@ def measure(project: Path, language: str, repeats: int, path: str | None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
-    parser.add_argument("--language", choices=("python", "typescript", "tsx"), default="python")
+    parser.add_argument(
+        "--language", choices=("python", "typescript", "tsx", "javascript", "jsx"), default="python"
+    )
     parser.add_argument("--file", help="Indexed path relative to the project root, using /")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()

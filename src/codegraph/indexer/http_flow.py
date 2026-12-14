@@ -414,7 +414,8 @@ def infer_wrappers(db, config, rows, seeds):
         "SELECT s.file_id,e.line,e.dst_full,t.file_id,t.name FROM edges e "
         "JOIN nodes s ON s.id=e.src_id JOIN nodes t ON t.id=e.dst_id "
         "JOIN files f ON f.id=s.file_id "
-        "WHERE e.type='calls' AND e.confidence='exact' AND f.language IN ('typescript','tsx')"
+        "WHERE e.type='calls' AND e.confidence='exact' "
+        "AND f.language IN ('typescript','tsx','javascript','jsx')"
     ):
         if file != target:
             exact[file, line, callee] = (target, name)

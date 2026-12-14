@@ -270,7 +270,11 @@ def _namespace(result: ParseResult) -> str:
             (i.module, i.symbol, i.alias, i.level, i.is_relative, i.is_reexport)
             for i in result.imports
         ],
-        [(e.src_local, e.dst_name, e.dst_full) for e in result.edges if e.type == "inherits"],
+        [
+            (e.src_local, e.type, e.dst_name, e.dst_full)
+            for e in result.edges
+            if e.type in ("inherits", "implements")
+        ],
     ]
     return hashlib.sha256(json.dumps(shape).encode()).hexdigest()
 
@@ -323,7 +327,7 @@ def _update(config, db, discovered, summary, semantics, log, *, reparse, stable_
     db.set_meta("parse_errors", json.dumps(errors))
     # Avoid an unbounded IN list for bulk edits.
     summary.selective = selective and 0 < len(edited) <= 128
-    frontend_only = summary.selective and languages <= {"typescript", "tsx"}
+    frontend_only = summary.selective and languages <= {"typescript", "tsx", "javascript", "jsx"}
     reuse_requests = summary.selective and languages == {"python"}
     clear_derived(db, frontend_only=frontend_only)
     summary.timings["parse_and_write"] = time.perf_counter() - start

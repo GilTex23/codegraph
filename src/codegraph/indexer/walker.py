@@ -26,6 +26,10 @@ LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".pyi": "python",
     ".ts": "typescript",
     ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
     ".php": "php",
     ".sh": "shell",
     ".service": "systemd",
@@ -165,6 +169,8 @@ def source_paths(
     selected = set(languages)
     if "typescript" in selected:
         selected.add("tsx")
+    if "javascript" in selected:
+        selected.add("jsx")
     if "deployment" in selected:
         selected.update(DEPLOYMENT_LANGUAGES)
     patterns = compile_ignore(exclude)

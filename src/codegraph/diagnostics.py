@@ -52,6 +52,7 @@ def quality(config):
             lines.append(f"{language}: {count} files, {nodes} nodes")
             for label, n in query(
                 """SELECT CASE WHEN e.resolved THEN e.confidence
+                WHEN e.evidence='stdlib' THEN 'stdlib'
                 WHEN e.confidence='external' THEN 'external'
                 WHEN e.evidence='ambiguous' THEN 'ambiguous' ELSE 'unknown' END AS kind,count(*)
                 FROM edges e JOIN nodes s ON s.id=e.src_id JOIN files f ON f.id=s.file_id
@@ -64,6 +65,19 @@ def quality(config):
         ).fetchone()
         if jsx:
             lines.append(f"{linked}/{jsx} JSX references linked")
+        paths = query(
+            "SELECT count(DISTINCT condition) FROM edges "
+            "WHERE type='jsx_render' AND resolved=1 AND condition LIKE 'route /%'"
+        ).fetchone()[0]
+        if paths:
+            lines.append(f"{paths} React Router paths linked")
+        fields, linked_fields = query(
+            "SELECT count(DISTINCT n.id),count(DISTINCT e.dst_id) FROM nodes n "
+            "LEFT JOIN edges e ON e.dst_id=n.id AND e.type IN ('reads','writes','serializes') "
+            "WHERE n.type='orm_column'"
+        ).fetchone()
+        if fields:
+            lines.append(f"{linked_fields}/{fields} ORM columns with indexed field evidence")
         endpoints = query("SELECT count(*) FROM nodes WHERE type='endpoint'").fetchone()[0]
         handlers = query(
             "SELECT count(*) FROM edges WHERE type='handles' AND resolved=1"

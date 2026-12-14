@@ -43,7 +43,7 @@ def prepare(spec, directory, competitor):
             path = (source / member.filename).resolve()
             if not path.is_relative_to(source) or member.external_attr >> 28 == 10:
                 continue
-            if path.suffix in (".py", ".ts", ".tsx", ".php"):
+            if path.suffix in (".py", ".ts", ".tsx", ".php", ".js", ".jsx", ".mjs", ".cjs"):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(z.read(member))
 
@@ -51,25 +51,34 @@ def prepare(spec, directory, competitor):
     config_path.write_text(
         "[project]\nroot = 'source'\ndb_path = '../graph.db'\n"
         f"[bridge]\nenabled = {str(bool(spec.get('framework'))).lower()}\n"
-        f"backend_framework = {json.dumps(spec.get('framework', 'fastapi'))}\n",
+        f"backend_framework = {json.dumps(spec.get('framework', 'fastapi'))}\n"
+        + "".join(
+            f"{key} = {json.dumps(spec[key])}\n"
+            for key in ("frontend_api_dir", "frontend_base_path")
+            if key in spec
+        ),
         encoding="utf-8",
     )
     config = load_config(config_path)
     summary = build(config)
-    options = cbm_env(directory)
-    proc = subprocess.run(
-        [competitor, "cli", "index_repository"],
-        cwd=source,
-        env=options,
-        check=True,
-        input=json.dumps({"repo_path": str(source)}),
-        capture_output=True,
-        encoding="utf-8",
-    )
-    report = json.loads(proc.stdout)
-    if not summary.files or not report.get("coverage", {}).get("files"):
-        raise RuntimeError(f"An empty index would invalidate this trial: {report}")
-    manifest = {"revision": revision, "files": summary.files, "cbm_project": report["project"]}
+    if not summary.files:
+        raise RuntimeError("An empty graph would invalidate this trial")
+    manifest = {"revision": revision, "files": summary.files}
+    if competitor:
+        options = cbm_env(directory)
+        proc = subprocess.run(
+            [competitor, "cli", "index_repository"],
+            cwd=source,
+            env=options,
+            check=True,
+            input=json.dumps({"repo_path": str(source)}),
+            capture_output=True,
+            encoding="utf-8",
+        )
+        report = json.loads(proc.stdout)
+        if not report.get("coverage", {}).get("files"):
+            raise RuntimeError(f"An empty competitor index would invalidate this trial: {report}")
+        manifest["cbm_project"] = report["project"]
     (directory / "snapshot.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
@@ -80,6 +89,25 @@ def cbm_env(directory):
         CBM_ALLOWED_ROOT=str(directory / "source"),
         CBM_WORKERS="2",
     )
+
+
+def score(case, text):
+    """Use only the case author's labelled fragments, including explicit negatives."""
+    normalized = text.replace(chr(92), "/").casefold()
+    missing = [s for s in case["required"] if s.casefold() not in normalized]
+    unexpected = [s for s in case.get("forbidden", ()) if s.casefold() in normalized]
+    hits = len(case["required"]) - len(missing)
+    return {
+        "missing": missing,
+        "unexpected": unexpected,
+        "passed": not missing and not unexpected,
+        "evidence_recall": hits / max(len(case["required"]), 1),
+        "labelled_precision": (
+            hits / (hits + len(unexpected))
+            if case.get("forbidden") and (hits or unexpected)
+            else None
+        ),
+    }
 
 
 def trial(directory, case, mode, model, competitor):
@@ -111,6 +139,8 @@ def trial(directory, case, mode, model, competitor):
                 "get_directory_outline",
                 "search_symbol",
                 "trace_endpoint",
+                "trace_field",
+                "trace_operation",
             ]
             env = {}
         else:
@@ -155,8 +185,6 @@ def trial(directory, case, mode, model, competitor):
         error = next((e for e in reversed(events) if "error" in e or "message" in e), None)
         return {"error": str(error or proc.stderr[-800:]), "seconds": time.perf_counter() - start}
     answer = "\n".join(i["text"] for i in items if i["type"] == "agent_message")
-    normalized = answer.replace("\\", "/").casefold()
-    missing = [s for s in case["required"] if s.casefold() not in normalized]
     calls = [i for i in items if i["type"] in ("command_execution", "mcp_tool_call")]
     first_graph = next(
         (
@@ -170,10 +198,9 @@ def trial(directory, case, mode, model, competitor):
         "commands_after_graph": sum(
             c["type"] == "command_execution" for c in calls[first_graph + 1 :]
         ),
-        "evidence_recall": 1 - len(missing) / max(len(case["required"]), 1),
+        **score(case, answer),
         "answer": answer,
-        "missing": missing,
-        "passed": not missing,
+        "total_tokens": usage["input_tokens"] + usage["output_tokens"],
         "usage": usage,
         "seconds": round(time.perf_counter() - start, 2),
         "calls": len(calls),
@@ -187,21 +214,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--cbm", type=Path, required=True)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--cbm", type=Path)
+    parser.add_argument("--model")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--limit", type=int)
     args = parser.parse_args()
     projects = json.loads(args.manifest.read_text(encoding="utf-8"))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    competitor = args.cbm.resolve(strict=True)
+    if not args.prepare_only and not args.model:
+        parser.error("--model is required to start agent sessions")
+    competitor = args.cbm.resolve(strict=True) if args.cbm else None
+    modes = MODES if competitor else MODES[:2]
     fingerprint = hashlib.sha256(args.manifest.read_bytes()).hexdigest()
     settings = {
         "manifest": fingerprint,
         "model": args.model,
         "codegraph": source_fingerprint(),
-        "competitor": hashlib.sha256(competitor.read_bytes()).hexdigest(),
+        "competitor": hashlib.sha256(competitor.read_bytes()).hexdigest() if competitor else None,
     }
     settings_path = output / "settings.json"
     previous_settings = (
@@ -212,9 +242,7 @@ def main():
         and previous_settings != settings
         and (
             (output / "results.jsonl").exists()
-            or any(
-                previous_settings.get(k) != settings[k] for k in ("manifest", "model", "competitor")
-            )
+            or any(previous_settings.get(k) != settings[k] for k in ("manifest", "competitor"))
         )
     ):
         parser.error("use a new output directory for different inputs or tool versions")
@@ -235,8 +263,8 @@ def main():
     count = 0
     for name, spec in projects.items():
         for index, case in enumerate(spec["cases"]):
-            for offset in range(len(MODES)):
-                mode = MODES[(index + offset) % len(MODES)]
+            for offset in range(len(modes)):
+                mode = modes[(index + offset) % len(modes)]
                 if (name, case["id"], mode) in done:
                     continue
                 row = trial(output / name, case, mode, args.model, competitor)

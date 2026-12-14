@@ -83,7 +83,11 @@ class UsageRecorder:
             "selection": selected.mode or None,
             "matches": selected.matches,
             "relationships": selected.relationships,
-            "truncated": selected.truncated or "... truncated" in content,
+            "declaration_only": selected.mode == "declaration",
+            "ambiguous": selected.mode == "ambiguous"
+            or content.startswith("Ambiguous ")
+            or " definitions named " in content.partition("\n")[0],
+            "truncated": selected.truncated or "... truncated" in content or content.endswith("…"),
             "empty": (selected.relationships == 0 and selected.mode in ("callers", "callees"))
             or "no endpoint or function matches" in content
             or " calls nothing (or has no body in the graph)" in content
@@ -187,6 +191,7 @@ def usage_report(path: Path, days: int | None, limit: int) -> dict:
         modes = Counter()
         versions = Counter()
         quality = Counter()
+        counts = Counter()
         for row in conn.execute(
             f"SELECT tool,elapsed_ms,{details} FROM calls WHERE at>=? ORDER BY elapsed_ms", (since,)
         ):
@@ -195,11 +200,20 @@ def usage_report(path: Path, days: int | None, limit: int) -> dict:
             versions[info.get("version", "unknown")] += 1
             if row["tool"] == "context":
                 modes[info.get("selection") or "unknown"] += 1
-            quality.update(k for k in ("empty", "truncated", "stale") if info.get(k))
+            quality.update(
+                k
+                for k in ("empty", "truncated", "stale", "declaration_only", "ambiguous")
+                if info.get(k)
+            )
+            for metric in ("matches", "relationships"):
+                if info.get(metric) is not None:
+                    counts[metric] += info[metric]
+                    counts[metric + "_calls"] += 1
         report.update(
             context_modes=dict(modes),
             versions=dict(versions),
             quality=dict(quality),
+            selection_counts=dict(counts),
             median_ms=median(durations) if durations else None,
             p95_ms=durations[(95 * len(durations) - 1) // 100] if durations else None,
         )
@@ -242,6 +256,12 @@ def render_usage(report: dict) -> str:
         ):
             if report[key]:
                 lines += ["", label] + [f"  {k}  {v}" for k, v in sorted(report[key].items())]
+        counts = report["selection_counts"]
+        for metric in ("matches", "relationships"):
+            if metric in counts:
+                lines.append(
+                    f"{counts[metric]} {metric} across {counts[metric + '_calls']} measured calls"
+                )
         lines += ["", "Clients"]
         lines += [
             f"  {r['client']}    {r['calls']} calls in {r['sessions']} sessions"

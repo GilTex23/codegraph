@@ -65,6 +65,8 @@ EDGE_TYPES = (
     "jsx_render",
     "context_provider",
     "context_consumer",
+    "serializes",
+    "response_schema",
 )
 
 MAX_DOCSTRING_CHARS = 500
@@ -104,7 +106,8 @@ class Edge:
     line: int | None = None
     dst_full: str | None = None
     receiver_type: str | None = None  # simple class annotation on a Python receiver
-    binding_target: str | None = None  # local callable's default, or "" if unknown
+    binding_target: str | None = None  # callable default or lazy JSX module, "" if shadowed
+    condition: str | None = None
 
 
 @dataclass(slots=True)

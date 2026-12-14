@@ -221,7 +221,7 @@ class GraphTools:
         if len(matches) > 1:
             return self._disambiguate(name, matches)
         rows = self._query(
-            "SELECT sf.path, s.name, s.type, e.line, e.confidence,e.type AS relation "
+            "SELECT sf.path, s.name, s.type, e.line, e.confidence,e.type AS relation,e.condition "
             "FROM edges e JOIN nodes s ON s.id = e.src_id JOIN files sf ON sf.id = s.file_id "
             "WHERE e.type IN ('calls','jsx_render') AND e.dst_id = ? AND e.resolved = 1 "
             "ORDER BY (e.confidence = 'heuristic'), sf.path, e.line LIMIT ?",
@@ -241,6 +241,7 @@ class GraphTools:
         lines = [
             f"{row['name']}  {row['type']}  {row['path']}:{row['line']}"
             f"{'  [JSX]' if row['relation'] == 'jsx_render' else ''}"
+            f"{'  ' + row['condition'] if row['condition'] else ''}"
             f"{'  [heuristic]' if row['confidence'] == 'heuristic' else ''}"
             for row in rows[: self.limit]
         ]
@@ -253,7 +254,8 @@ class GraphTools:
         if len(matches) > 1:
             return self._disambiguate(name, matches)
         rows = self._query(
-            "SELECT e.dst_name, e.line, e.resolved, e.confidence, tf.path, t.type, t.line_start "
+            "SELECT e.dst_name,e.line,e.resolved,e.confidence,e.evidence,"
+            "tf.path,t.type,t.line_start "
             "FROM edges e LEFT JOIN nodes t ON t.id = e.dst_id "
             "LEFT JOIN files tf ON tf.id = t.file_id "
             "WHERE e.type = 'calls' AND e.src_id = ? "
@@ -270,7 +272,8 @@ class GraphTools:
                     f"{row['dst_name']}  {row['type']}  {row['path']}:{row['line_start']}{mark}"
                 )
             elif row["confidence"] == "external":
-                lines.append(f"{row['dst_name']}  third-party  (call at line {row['line']})")
+                label = "stdlib" if row["evidence"] == "stdlib" else "third-party"
+                lines.append(f"{row['dst_name']}  {label}  (call at line {row['line']})")
             else:
                 lines.append(f"{row['dst_name']}  ?  unresolved  (call at line {row['line']})")
         return _with_truncation_note(lines, len(rows), self.limit)
@@ -543,10 +546,15 @@ class GraphTools:
                     f"{row['path']}:{row['line_start']}{mark}"
                 )
                 if row["evidence_path"]:
+                    prefix = (
+                        "  "
+                        if row["type"] in ("jsx_render", "passes_callback", "passes_prop")
+                        else "  if "
+                    )
                     lines.append(
                         f"{'  ' * (level + 2)}{row['evidence_path']}:{row['evidence_line']} "
                         f"{row['evidence']}"
-                        + (f"  if {row['condition']}" if row["condition"] else "")
+                        + (prefix + row["condition"] if row["condition"] else "")
                     )
         if len(lines) > NEIGHBOR_HARD_LIMIT:
             lines = lines[:NEIGHBOR_HARD_LIMIT]
@@ -641,6 +649,13 @@ class GraphTools:
 
     # ------------------------------------------------------------- endpoints
 
+    def trace_field(self, name: str, max_tokens: int = 1200) -> str:
+        """Follow one SQLAlchemy field through backend access, HTTP, UI and tests."""
+        from .fields import trace_field
+
+        with self._lock:
+            return trace_field(self, name, max_tokens)
+
     def trace_endpoint(self, path_or_name: str) -> str:
         # Match on the route path, or on the name of the function handling it.
         endpoints = self._query(
@@ -705,6 +720,15 @@ class GraphTools:
             ):
                 mark = " [heuristic]" if row["confidence"] == "heuristic" else ""
                 out.append(f"  <- frontend {row['name']}  {row['path']}:{row['line']}{mark}")
+            for item in self._query(
+                "SELECT DISTINCT e.type, t.name, ef.path, e.line FROM edges e "
+                "JOIN nodes t ON t.id=e.dst_id JOIN files ef ON ef.id=e.evidence_file_id "
+                "WHERE e.src_id=? AND (e.type='response_schema' OR "
+                "(e.type='writes' AND t.type='orm_column')) ORDER BY e.type,e.line,t.name LIMIT 6",
+                (handler_row["id"],),
+            ):
+                kind = "response" if item["type"] == "response_schema" else "writes [heuristic]"
+                out.append(f"  {kind} {item['name']}  {item['path']}:{item['line']}")
             self._trace_rpc(endpoint["id"], out)
             for operation in self._query(
                 "SELECT n.name FROM edges e JOIN nodes n ON n.id=e.dst_id "
@@ -973,7 +997,7 @@ def _normalize_domain(text: str) -> str:
 
 def _layer_of(path: str, language: str) -> str:
     parts = set(path.lower().split("/"))
-    if language in ("typescript", "tsx"):
+    if language in ("typescript", "tsx", "javascript", "jsx"):
         return "frontend"
     for layer, markers in _LAYER_RULES:
         if parts & set(markers):

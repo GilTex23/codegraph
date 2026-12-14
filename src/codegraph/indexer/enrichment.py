@@ -22,10 +22,18 @@ def clear_derived(db: Database, *, frontend_only=False) -> None:
             conn.execute(
                 "DELETE FROM edges WHERE type='tests' AND src_id IN "
                 "(SELECT n.id FROM nodes n JOIN files f ON f.id=n.file_id "
-                "WHERE f.language IN ('typescript','tsx'))"
+                "WHERE f.language IN ('typescript','tsx','javascript','jsx'))"
             )
             return
-        kinds = (*OPERATION_EDGES, "tests", "reads", "writes", "defines")
+        kinds = (
+            *OPERATION_EDGES,
+            "tests",
+            "reads",
+            "writes",
+            "defines",
+            "serializes",
+            "response_schema",
+        )
         placeholders = ",".join("?" for _ in kinds)
         conn.execute(f"DELETE FROM edges WHERE type IN ({placeholders})", kinds)
         node_types = ("operation", *DATA_NODE_TYPES)

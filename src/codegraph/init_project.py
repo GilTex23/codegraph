@@ -61,6 +61,7 @@ SERVER_TOOLS = (
     "get_domain_slice",
     "trace_endpoint",
     "trace_operation",
+    "trace_field",
 )
 
 
@@ -77,6 +78,7 @@ class Detected:
     frontend_api_dir: str | None = None
     python_files: int = 0
     ts_files: int = 0
+    js_files: int = 0
     php_files: int = 0
 
     @property
@@ -86,6 +88,8 @@ class Detected:
             languages.append("python")
         if self.ts_files:
             languages.append("typescript")
+        if self.js_files:
+            languages.append("javascript")
         if self.php_files:
             languages.append("php")
         if self.deployment_roots:
@@ -148,8 +152,10 @@ def detect(root: Path) -> Detected:
             python_paths.append(relative)
             if not found.fastapi and _mentions_fastapi(path):
                 found.fastapi = True
-        elif suffix in (".ts", ".tsx"):
+        elif file_language(path) in ("typescript", "tsx", "javascript", "jsx"):
             ts_paths.append(relative)
+            if file_language(path) in ("javascript", "jsx"):
+                found.js_files += 1
         elif suffix == ".php":
             php_paths.append(relative)
             if not found.wordpress and _mentions(path, WORDPRESS_MARKERS):
@@ -158,7 +164,7 @@ def detect(root: Path) -> Detected:
             deployment_paths.append(relative)
 
     found.python_files = len(python_paths)
-    found.ts_files = len(ts_paths)
+    found.ts_files = len(ts_paths) - found.js_files
     found.php_files = len(php_paths)
     found.python_roots = _source_roots(python_paths, root)
     found.ts_roots = _source_roots(ts_paths, root)
@@ -220,7 +226,7 @@ def _api_dir(ts_roots: list[str], root: Path) -> str | None:
             for name in API_DIR_NAMES:
                 if (root / parent / name).is_dir():
                     return (Path(parent) / name).as_posix() + "/"
-            for name in ("api.ts", "api.tsx"):
+            for name in ("api.ts", "api.tsx", "api.js", "api.jsx", "api.mjs", "api.cjs"):
                 if (root / parent / name).is_file():
                     return (Path(parent) / name).as_posix()
     return None
@@ -648,7 +654,8 @@ def render_report(result: InitResult, *, no_build: bool = True) -> str:
     """Human-readable summary of what init did and what it guessed."""
     detected = result.detected
     lines = [
-        f"detected: {detected.python_files} Python file(s), {detected.ts_files} TypeScript file(s)",
+        f"detected: {detected.python_files} Python file(s), {detected.ts_files} TypeScript file(s)"
+        f", {detected.js_files} JavaScript file(s)",
         f"include:  {', '.join(detected.include)}",
         f"bridge:   {detected.framework or 'not detected'}"
         + (f"  api dir: {detected.frontend_api_dir}" if detected.frontend_api_dir else ""),

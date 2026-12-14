@@ -114,6 +114,56 @@ The next performance question is whether backend data analysis can reuse
 facts across Python edits without losing cross-file evidence. Query-time
 refresh remains an open decision.
 
+## Field tracing and evaluation checkpoint · 2026-12-14
+
+- **Stages 4–6.** Quality reports distinguish recognized Python and `node:`
+  standard-library calls and count linked fields and UI paths. Nested
+  declarations stay within their enclosing scopes. TypeScript dispatch
+  through a single explicit interface implementation is heuristic.
+  React Router literal paths, imported lazy wrappers and named React Query
+  callbacks have fixtures, including shadowing and dynamic alternatives.
+- **Stages 8–9.** `trace-field`, the MCP tool `trace_field` and `context`
+  accept an ORM attribute or its SQL column name. Analysis follows typed
+  helpers, scalar queries, common async session operations and assignments.
+  Results separate filters, writes, reads, explicit Pydantic mappings and
+  declared response types. Routes, client functions, React components and
+  related test sites carry source locations. Inferred paths require source
+  verification. Unresolved edges and global name guesses are excluded.
+- **Stage 10.** Usage reports include flags and measured counts across
+  calls. Both benchmarks accept labelled negative fragments. Offline
+  retrieval supports a local ripgrep comparison without a model or a third
+  indexing tool. Live model trials remain separate.
+- **Stages 11–12.** JavaScript and JSX share frontend analysis with
+  TypeScript, including ES imports, HTTP, test references and selective
+  updates. Existing explicit language lists need `"javascript"` to opt in.
+  Python and TSX edits on both projects still matched all 12 full rebuilds.
+
+The scheduler's 246-file graph had 484 of 551 mapped columns with access
+or serialization evidence, 21 linked React Router paths and 194 of 194
+detected HTTP requests linked to 193 distinct routes. The bounded trace
+for `ProductionOrder.status` found 7 write sites, 2 filters, 18 reads,
+2 explicit schema mappings, 28 possible API routes, 10 UI components
+and 9 test references. These counts describe static evidence. They do
+not measure database transactions, runtime coverage or assertion quality.
+
+A single offline lookup per task used a 1,200-token cap on Git snapshots
+`d244dab` (Kvazar frontend) and `f4d77d4` (scheduler backend and frontend).
+The baseline used a literal anchor with two surrounding lines. The graph
+received the question and anchor. The table shows matching required
+fragments and returned tokens. No labelled negative occurred.
+
+| Task | Codegraph hits | Tokens | ripgrep hits | Tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Five JSX render sites for `RuntimeActions` | 5/5 | 97 | 5/5 | 1,042 |
+| Four backend functions, client and page for `ProductionOrder.status` | 6/6 | 900 | 0/6 | 306 |
+| File containing `approve_production_order` | 1/1 | 450 | 1/1 | 1,200 |
+
+This small sample tests retrieval only. Broader labelled cases, controlled
+agent sessions and verification of total session costs remain open. Other
+open items include platform-specific installer tests, dynamic state and
+ORM patterns, and the decision about automatic index refresh. Expand
+PHP, WordPress and state-library coverage when concrete projects justify it.
+
 ## 1. Keep project dependencies intact
 
 ### Installation and updates

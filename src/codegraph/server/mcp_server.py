@@ -28,6 +28,7 @@ For a known literal or a single declaration, a targeted text search also works.
   get_directory_outline    -> which file do I want, before opening one
   get_file_outline         -> instead of reading a whole file
   get_change_impact        -> what am I editing, and what does it break
+  trace_field              -> SQLAlchemy field access, schemas, API, UI and tests
   trace_endpoint           -> follow one HTTP route end to end
   trace_operation          -> follow one queued RPC operation and its receipt
 
@@ -186,6 +187,14 @@ def build_server(config: Config):
         returned, marked as such.
         """
         return tools.trace_endpoint(path_or_name)
+
+    @server.tool()
+    def trace_field(name: str, max_tokens: int = 1200) -> str:
+        """Trace a SQLAlchemy Model.field or table.column through services, API, UI and tests.
+
+        Heuristic links identify possible dependencies. Check locations before changing behavior.
+        """
+        return tools.trace_field(name, max_tokens)
 
     @server.tool()
     def trace_operation(name: str) -> str:

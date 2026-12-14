@@ -61,14 +61,25 @@ def task_context(tools: GraphTools, task: str, max_tokens: int) -> str:
     if not task:
         raise ValueError("task must contain a symbol, route, path or search terms")
     selection = _selection.get() or _Selection()
-    target, evidence = _evidence(tools, task, selection)
+    target, evidence = _evidence(tools, task, selection, max_tokens)
     selection.target = target
     result = fit_lines(evidence, max_tokens)
-    selection.truncated = result != evidence or "... truncated" in result
+    selection.truncated = result != evidence or "... truncated" in result or result.endswith("…")
     return result
 
 
-def _evidence(tools: GraphTools, task: str, selection: _Selection) -> tuple[str, str]:
+def record_field_counts(matches: int, relationships: int | None = None) -> None:
+    selection = _selection.get()
+    if selection is not None:
+        selection.matches = matches
+        selection.relationships = relationships
+        if matches > 1:
+            selection.mode = "ambiguous"
+
+
+def _evidence(
+    tools: GraphTools, task: str, selection: _Selection, max_tokens: int
+) -> tuple[str, str]:
     selection.mode = "endpoint"
     verb_route = _HTTP.search(task)
     if verb_route:
@@ -90,6 +101,17 @@ def _evidence(tools: GraphTools, task: str, selection: _Selection) -> tuple[str,
             if path.startswith("/") and " " not in path:
                 return path, tools.trace_endpoint(path)
 
+        if (
+            "." in anchor
+            and " " not in anchor
+            and tools._query(
+                "SELECT 1 FROM nodes WHERE type='orm_column' AND "
+                "(name=? OR qualified_name=? OR signature=?) LIMIT 1",
+                (anchor, anchor, anchor),
+            )
+        ):
+            selection.mode = "field"
+            return anchor, tools.trace_field(anchor, max_tokens)
         matches = tools._nodes_named(anchor)
         if not matches and "-" in anchor and " " not in anchor:
             # A route slug often appears in a ticket without its router prefix.
